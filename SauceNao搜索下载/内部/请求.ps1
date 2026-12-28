@@ -1,0 +1,112 @@
+using namespace System.Net.Http
+
+function New-图像客户端 {
+    $处理器 = [HttpClientHandler]::new()
+    $处理器.AllowAutoRedirect = $false
+    $处理器.AutomaticDecompression = [Net.DecompressionMethods]::All
+    $客户端 = [HttpClient]::new($处理器)
+    $客户端.Timeout = [Threading.Timeout]::InfiniteTimeSpan
+    $客户端.MaxResponseContentBufferSize = 8MB
+    $客户端.DefaultRequestHeaders.UserAgent.ParseAdd('SauceNAO-Search-Download/1.0 (PowerShell)')
+    $客户端
+}
+
+function Invoke-图像请求 {
+    param($客户端, [uri]$地址, [uri]$来源, [HttpContent]$表单, [string]$保存路径, [switch]$原文)
+
+    $方法 = if ($表单) { [HttpMethod]::Post } else { [HttpMethod]::Get }
+    $请求 = [HttpRequestMessage]::new($方法, $地址)
+    $取消 = [Threading.CancellationTokenSource]::new()
+    $响应 = $null
+    try {
+        $请求.Headers.Referrer = $来源
+        $请求.Content = $表单
+        $模式 = [HttpCompletionOption]::ResponseContentRead
+        $取消.CancelAfter(90000)
+        if ($保存路径) {
+            $模式 = [HttpCompletionOption]::ResponseHeadersRead
+            $取消.CancelAfter(300000)
+        }
+        $响应 = $客户端.SendAsync($请求, $模式, $取消.Token).GetAwaiter().GetResult()
+        if (!$响应.IsSuccessStatusCode) {
+            $状态码 = [int]$响应.StatusCode
+            $说明 = "请求 $($地址.Host) 失败（HTTP $状态码）。"
+            if ($响应.Headers.RetryAfter) { $说明 += " Retry-After: $($响应.Headers.RetryAfter)" }
+            if ($表单 -and $状态码 -in 401, 402, 403, 429) {
+                $每日限额 = $false
+                if ($状态码 -eq 429 -and $地址.Host -eq 'saucenao.com') {
+                    try {
+                        $正文 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
+                        $数据 = ConvertFrom-Json -InputObject $正文 -ErrorAction Stop
+                        $说明文本 = [string]$数据.header.message
+                        $每日限额 = $说明文本 -match '(?i)daily|24\s*hour|long.?limit'
+                        if (![string]::IsNullOrWhiteSpace($说明文本)) { $说明 += " SauceNAO: $($说明文本.Trim())" }
+                    }
+                    catch { Write-Verbose "无法解析 SauceNAO 429 响应正文：$($_.Exception.Message)" }
+                }
+                $异常 = [Net.Http.HttpRequestException]::new("$说明 请检查 SauceNAO 密钥或额度。", $null, $响应.StatusCode)
+                $异常.Data['SauceNAO每日限额'] = $每日限额
+                throw $异常
+            }
+            throw $说明
+        }
+        if (!$保存路径) {
+            $正文 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
+            if ($原文) { return $正文 }
+            try { return ConvertFrom-Json -InputObject $正文 -ErrorAction Stop }
+            catch { throw "$($地址.Host) 未返回有效的 JSON。" }
+        }
+
+        $长度 = $响应.Content.Headers.ContentLength
+        if ($长度 -gt 128MB) { throw '原图超过 128 MiB。' }
+        $输入流 = $响应.Content.ReadAsStreamAsync($取消.Token).GetAwaiter().GetResult()
+        $输出流 = [IO.File]::Open($保存路径, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try {
+            $缓冲 = [byte[]]::new(65536)
+            while (($字节数 = $输入流.ReadAsync($缓冲, 0, $缓冲.Length, $取消.Token).GetAwaiter().GetResult()) -gt 0) {
+                if ($输出流.Length + $字节数 -gt 128MB) { throw '原图超过 128 MiB。' }
+                $输出流.Write($缓冲, 0, $字节数)
+            }
+            if ($null -ne $长度 -and $输出流.Length -ne $长度) { throw '原图传输不完整。' }
+        }
+        finally { $输出流.Dispose() }
+    }
+    catch [OperationCanceledException] { throw "请求 $($地址.Host) 超时。" }
+    finally {
+        if ($响应) { $响应.Dispose() }
+        $请求.Dispose()
+        $取消.Dispose()
+    }
+}
+
+function Invoke-SauceNAO搜索 {
+    param($客户端, [securestring]$密钥, [byte[]]$样本)
+
+    $表单 = [MultipartFormDataContent]::new()
+    try {
+        $表单.Add([StringContent]::new([Net.NetworkCredential]::new('', $密钥).Password.Trim()), 'api_key')
+        $表单.Add([StringContent]::new('2'), 'output_type')
+        $表单.Add([StringContent]::new('999'), 'db')
+        $表单.Add([StringContent]::new('16'), 'numres')
+        $文件 = [ByteArrayContent]::new($样本)
+        $文件.Headers.ContentType = [Headers.MediaTypeHeaderValue]::new('image/jpeg')
+        $表单.Add($文件, 'file', 'image.jpg')
+        $响应 = Invoke-图像请求 $客户端 'https://saucenao.com/search.php' -表单 $表单
+        if ($null -eq $响应.header.status) { throw 'SauceNAO 响应缺少状态。' }
+        if ([int]$响应.header.status -ne 0) {
+            $消息 = [string]$响应.header.message
+            $说明 = "SauceNAO 搜索失败（API 状态 $($响应.header.status)）"
+            if (![string]::IsNullOrWhiteSpace($消息)) { $说明 += "：$($消息.Trim())" }
+            $短时剩余 = $响应.header.short_remaining -as [int]
+            $每日剩余 = $响应.header.long_remaining -as [int]
+            $额度耗尽 = $null -ne $短时剩余 -and $短时剩余 -lt 0 -or
+                $null -ne $每日剩余 -and $每日剩余 -lt 0 -or
+                $消息 -match '(?i)(short.?limit|30\s*second|daily|24\s*hour|long.?limit|quota.*(?:exhaust|limit)|(?:exhaust|limit).*quota)'
+            if ($额度耗尽) { throw [SauceNAO额度耗尽异常]::new($说明) }
+            throw [InvalidOperationException]::new($说明)
+        }
+        if ($响应.results -isnot [array]) { throw 'SauceNAO 响应缺少结果列表。' }
+        [pscustomobject]@{ results = $响应.results }
+    }
+    finally { $表单.Dispose() }
+}
