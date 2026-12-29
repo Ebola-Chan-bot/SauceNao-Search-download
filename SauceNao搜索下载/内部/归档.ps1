@@ -33,16 +33,17 @@ function Test-下载条件 {
 }
 
 function Get-已有原图 {
-    param($缓存, [string]$相对路径, [string]$目录, [double]$最小相似度, $本地信息, [int]$最小宽度 = 0, [int]$最小高度 = 0)
+    param($缓存, [string]$相对路径, [string]$目录, [double]$最小相似度, $本地信息, [int]$最小宽度, [int]$最小高度, [int]$结果序号)
 
-    foreach ($记录 in $缓存.归档) {
+    foreach ($记录 in ($缓存.归档组 ?? $缓存.归档)) {
+        if ($记录.结果序号 -ne $结果序号) { continue }
         if ($记录.源文件 -ne $相对路径 -or $记录.相似度 -lt $最小相似度) { continue }
         if (!$记录.文件名 -or [IO.Path]::GetFileName($记录.文件名) -ne $记录.文件名) { continue }
         $路径 = [IO.Path]::Combine($目录, $记录.文件名)
         if ([IO.File]::Exists($路径) -and (Get-FileHash -LiteralPath $路径).Hash -eq $记录.摘要) {
             try { $实测 = Get-图片信息 $路径 }
             catch { Write-Verbose "无法读取已有原图：$($_.Exception.Message)"; continue }
-            if (Test-下载条件 $实测 $本地信息 $最小宽度 $最小高度) { return $记录 }
+            if (Test-下载条件 $实测 $本地信息 $最小宽度 $最小高度) { $记录 }
         }
     }
 }
@@ -67,7 +68,6 @@ function Save-候选原图 {
         try {
             if (!$原图.原图地址) {
                 $失败说明.Add("第 $($页码 + 1) 页没有可下载地址。")
-                $标记完成 = $true
             }
             elseif (($原图.宽度 -gt 0 -and $原图.宽度 -lt $最小宽度) -or
                 ($原图.高度 -gt 0 -and $原图.高度 -lt $最小高度) -or
@@ -87,7 +87,7 @@ function Save-候选原图 {
                     $原名 = [IO.Path]::GetFileNameWithoutExtension($相对路径)
                     if ($原名.Length -gt 180) { $原名 = $原名.Substring(0, 180) }
                     $页后缀 = if ($null -ne $原图.页码) { "_p$页码" } else { '' }
-                    $基本名 = "${原名}_$($候选.图站)${页后缀}_$($实测.宽度)x$($实测.高度)"
+                    $基本名 = "${原名}_结果$($候选.结果序号)_$($候选.图站)${页后缀}_$($实测.宽度)x$($实测.高度)"
                     $序号 = 0
                     do {
                         $后缀 = if ($序号) { "_$序号" } else { '' }
@@ -101,6 +101,7 @@ function Save-候选原图 {
                     } while ((Get-FileHash -LiteralPath $路径).Hash -ne $摘要)
                     $归档项 = [pscustomobject]@{
                         源文件 = $相对路径
+                        结果序号 = $候选.结果序号
                         文件名 = $文件名
                         摘要 = $摘要
                         图站 = $候选.图站
@@ -134,7 +135,6 @@ function Save-候选原图 {
             }
             else {
                 $失败说明.Add("${页说明}：$异常消息")
-                $标记完成 = $true
             }
         }
         finally { [IO.File]::Delete($临时路径) }

@@ -1,5 +1,7 @@
 using namespace System.Net.Http
 
+$script:搜索重试状态码 = 429, 500, 521
+
 function New-图像客户端 {
     $处理器 = [HttpClientHandler]::new()
     $处理器.AllowAutoRedirect = $false
@@ -9,6 +11,21 @@ function New-图像客户端 {
     $客户端.MaxResponseContentBufferSize = 8MB
     $客户端.DefaultRequestHeaders.UserAgent.ParseAdd('SauceNAO-Search-Download/1.0 (PowerShell)')
     $客户端
+}
+
+function Get-诊断地址 {
+    param([uri]$地址)
+
+    $公开地址 = [UriBuilder]::new($地址)
+    $公开地址.UserName = ''
+    $公开地址.Password = ''
+    $公开地址.Fragment = ''
+    $参数 = [Web.HttpUtility]::ParseQueryString($地址.Query)
+    foreach ($名称 in $参数.AllKeys) {
+        if ($名称 -notin 'page', 's', 'id', 'tags', 'limit', 'illust_id') { $参数.Remove($名称) }
+    }
+    $公开地址.Query = $参数.ToString()
+    $公开地址.Uri.AbsoluteUri
 }
 
 function Invoke-图像请求 {
@@ -28,10 +45,19 @@ function Invoke-图像请求 {
             $取消.CancelAfter(300000)
         }
         $响应 = $客户端.SendAsync($请求, $模式, $取消.Token).GetAwaiter().GetResult()
-        if (!$响应.IsSuccessStatusCode) {
+        $验证标记 = $null
+        $需要验证 = $响应.Headers.TryGetValues('cf-mitigated', [ref]$验证标记) -and $验证标记 -contains 'challenge'
+        if (!$响应.IsSuccessStatusCode -or $需要验证) {
             $状态码 = [int]$响应.StatusCode
             $说明 = "请求 $($地址.Host) 失败（HTTP $状态码）。"
-            if ($状态码 -in 429, 521) {
+            if (!$需要验证 -and $状态码 -eq 403 -and !$保存路径 -and $响应.Content.Headers.ContentType.MediaType -eq 'text/html' -and
+                $响应.Headers.Server -match 'cloudflare') {
+                $网页 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
+                $需要验证 = $网页 -match '<title>\s*Just a moment\.{3}\s*</title>'
+            }
+            if ($需要验证) { $说明 += 'Cloudflare 要求浏览器验证。' }
+            $说明 += " URL=$(Get-诊断地址 $地址)"
+            if ($状态码 -in $script:搜索重试状态码) {
                 $头值 = {
                     param([string]$名称)
                     $值组 = $null
@@ -49,7 +75,7 @@ function Invoke-图像请求 {
                     if ($正文摘要.Length -gt 1200) { $正文摘要 = $正文摘要.Substring(0, 1200) + '…' }
                 }
                 catch { $正文摘要 = "读取响应正文失败：$($_.Exception.Message)" }
-                $说明 += " URL=$($地址.AbsoluteUri); Content-Type=$contentType; Server=$server; CF-Ray=$cfRay; Retry-After=$retryAfter; Body=$正文摘要"
+                $说明 += "; Content-Type=$contentType; Server=$server; CF-Ray=$cfRay; Retry-After=$retryAfter; Body=$正文摘要"
             }
             if ($表单 -and $状态码 -in 401, 402, 403, 429) {
                 $每日限额 = $false
@@ -62,23 +88,28 @@ function Invoke-图像请求 {
                     }
                     catch { Write-Verbose "无法解析 SauceNAO 429 响应正文：$($_.Exception.Message)" }
                 }
-                $异常 = [Net.Http.HttpRequestException]::new("$说明 请检查 SauceNAO 密钥或额度。", $null, $响应.StatusCode)
+                if (!$需要验证) { $说明 += ' 请检查 SauceNAO 密钥或额度。' }
+                $异常 = [Net.Http.HttpRequestException]::new($说明, $null, $响应.StatusCode)
                 $异常.Data['SauceNAO每日限额'] = $每日限额
                 throw $异常
             }
             throw [Net.Http.HttpRequestException]::new($说明, $null, $响应.StatusCode)
         }
+        $媒体类型 = [string]$响应.Content.Headers.ContentType.MediaType
         if (!$保存路径) {
             $正文 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
+            if ($媒体类型 -eq 'text/html' -and $响应.Headers.Server -match 'cloudflare' -and
+                $正文 -match '<title>\s*Just a moment\.{3}\s*</title>') {
+                throw "Cloudflare 要求浏览器验证。 URL=$(Get-诊断地址 $地址)"
+            }
             if ($原文) { return $正文 }
             try { return ConvertFrom-Json -InputObject $正文 -ErrorAction Stop }
-            catch { throw "$($地址.Host) 未返回有效的 JSON。" }
+            catch { throw "$($地址.Host) 未返回有效的 JSON。 URL=$(Get-诊断地址 $地址)" }
         }
 
         $长度 = $响应.Content.Headers.ContentLength
-        $媒体类型 = [string]$响应.Content.Headers.ContentType.MediaType
         if (!$媒体类型.StartsWith('image/', [StringComparison]::OrdinalIgnoreCase)) {
-            throw "原图地址返回的不是图片内容（Content-Type: $媒体类型）。"
+            throw "原图地址返回的不是图片内容（Content-Type: $媒体类型）。 URL=$(Get-诊断地址 $地址)"
         }
         if ($长度 -gt 128MB) { throw '原图超过 128 MiB。' }
         $输入流 = $响应.Content.ReadAsStreamAsync($取消.Token).GetAwaiter().GetResult()
@@ -93,7 +124,7 @@ function Invoke-图像请求 {
         }
         finally { $输出流.Dispose() }
     }
-    catch [OperationCanceledException] { throw "请求 $($地址.Host) 超时。" }
+    catch [OperationCanceledException] { throw [TimeoutException]::new("请求 $($地址.Host) 超时。") }
     finally {
         if ($响应) { $响应.Dispose() }
         $请求.Dispose()
