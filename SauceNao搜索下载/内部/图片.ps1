@@ -5,6 +5,18 @@ function Get-图片信息 {
 
     $文件流 = [IO.File]::OpenRead($路径)
     try {
+        $探测长度 = [Math]::Min(256, $文件流.Length)
+        if ($探测长度 -gt 0) {
+            $探测字节 = [byte[]]::new($探测长度)
+            $null = $文件流.Read($探测字节, 0, $探测字节.Length)
+            $探测文本 = [Text.Encoding]::UTF8.GetString($探测字节).TrimStart([char]0xFEFF, [char]0x00, [char]0x09, [char]0x0A, [char]0x0D, ' ')
+            if ($探测文本 -match '(?is)^<(?:!doctype\s+html|html\b)' -or $探测文本 -match '(?is)<title>\s*429\s+Too\s+Many\s+Requests') {
+                $标题 = [regex]::Match($探测文本, '(?is)<title>\s*(?<title>.*?)\s*</title>').Groups['title'].Value.Trim()
+                if (!$标题) { $标题 = 'HTML 错误页面' }
+                throw "文件扩展名是图片，但文件内容是 $标题；它不是图片文件，请删除或重新获取原图。"
+            }
+            $文件流.Position = 0
+        }
         $解码器 = [Windows.Media.Imaging.BitmapDecoder]::Create(
             $文件流, [Windows.Media.Imaging.BitmapCreateOptions]::IgnoreColorProfile,
             [Windows.Media.Imaging.BitmapCacheOption]::OnDemand

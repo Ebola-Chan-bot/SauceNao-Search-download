@@ -10,7 +10,7 @@ class SauceNAO额度耗尽异常 : System.Exception {
 }
 
 function Wait-SauceNAO搜索配额 {
-    param([scriptblock]$等待提示)
+    param([int]$每窗口最多次数 = 4, [scriptblock]$等待提示)
 
     $状态路径 = [IO.Path]::Combine($env:LOCALAPPDATA, 'SauceNao搜索下载', '搜索限流.json')
     $互斥体 = [Threading.Mutex]::new($false, 'Local\SauceNao搜索下载-SauceNAO限流')
@@ -37,7 +37,7 @@ function Wait-SauceNAO搜索配额 {
                 }
                 catch { Write-Verbose "SauceNAO 限流状态无法读取，将重新建立：$($_.Exception.Message)" }
             }
-            if ($时间戳组.Count -lt 4) {
+            if ($时间戳组.Count -lt $每窗口最多次数) {
                 $时间戳组.Add($现在)
                 $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($状态路径))
                 $临时路径 = "$状态路径.$([guid]::NewGuid().ToString('N')).tmp"
@@ -98,17 +98,40 @@ function Get-图站候选缓存 {
     }
 }
 
-function Save-图站候选缓存 {
-    param($缓存, [string]$缓存路径, $候选, [string]$策略, [string]$状态, [string]$说明, $归档记录)
+function Remove-非白名单图站缓存 {
+    param($缓存, [string]$缓存路径)
 
+    if (!$缓存.PSObject.Properties['图站记录']) { return $false }
+    $原记录数 = @($缓存.图站记录).Count
+    $缓存.图站记录 = @($缓存.图站记录 | Where-Object { $_.状态 -in '已下载', '无更大图', 'HTTP404' })
+    if (@($缓存.图站记录).Count -eq $原记录数) { return $false }
+    Save-搜索缓存 $缓存路径 $缓存
+    $true
+}
+
+function Save-图站候选缓存 {
+    param($缓存, [string]$缓存路径, $候选, [string]$策略, [string]$状态, [string]$说明, $归档记录, [int[]]$已完成页, [int]$页数)
+
+    if ($状态 -notin '已下载', '无更大图', 'HTTP404') { return }
     $编号 = "$($候选.图站)/$($候选.编号)"
+    $旧记录 = Get-图站候选缓存 $缓存 $候选 $策略
     $记录组 = @($缓存.图站记录 | Where-Object { $_.编号 -ne $编号 -or $_.策略 -ne $策略 })
+    $归档组 = @($旧记录.归档组)
+    foreach ($归档项 in @($归档记录)) {
+        if (!$归档项) { continue }
+        $归档组 = @($归档组 | Where-Object { $_.文件名 -ne $归档项.文件名 }) + @($归档项)
+    }
+    $完成组 = @($旧记录.已完成页)
+    foreach ($页 in $已完成页) { if ($页 -notin $完成组) { $完成组 += $页 } }
     $新记录 = [pscustomobject]@{
         编号 = $编号
         策略 = $策略
         状态 = $状态
         说明 = $说明
-        归档 = $归档记录
+        页数 = if ($页数 -gt 0) { $页数 } else { $旧记录.页数 }
+        已完成页 = @($完成组)
+        归档组 = @($归档组)
+        归档 = if ($归档组.Count) { $归档组[0] } else { $null }
         时间 = [DateTimeOffset]::UtcNow.ToString('o')
     }
     $缓存.图站记录 = $记录组 + @($新记录)
@@ -128,6 +151,18 @@ function Test-瞬态网络错误 {
         $当前异常 = $当前异常.InnerException
     }
     $false
+}
+
+function Get-HTTP错误状态 {
+    param([Exception]$异常)
+
+    $当前异常 = $异常
+    while ($当前异常) {
+        if ($当前异常 -is [Net.Http.HttpRequestException] -and $null -ne [object]$当前异常.StatusCode) {
+            return [int]$当前异常.StatusCode
+        }
+        $当前异常 = $当前异常.InnerException
+    }
 }
 
 function Invoke-单图找回 {
@@ -153,6 +188,7 @@ function Invoke-单图找回 {
         $缓存路径 = [IO.Path]::Combine($批次.缓存目录, "$摘要.json")
         $缓存 = $null
         if (!$批次.刷新搜索 -or $批次.已刷新.Contains($摘要)) { $缓存 = Get-搜索缓存 $缓存路径 }
+        if ($缓存) { $null = Remove-非白名单图站缓存 $缓存 $缓存路径 }
         $结果.使用缓存 = $null -ne $缓存
         $本地信息 = Get-图片信息 $图片.FullName -生成样本:(!$缓存)
         $结果.本地宽度 = $本地信息.宽度
@@ -167,7 +203,7 @@ function Invoke-单图找回 {
             $null = [IO.Directory]::CreateDirectory($批次.缓存目录)
             $重试间隔秒 = 1L
             while ($true) {
-                Wait-SauceNAO搜索配额 $批次.更新状态
+                Wait-SauceNAO搜索配额 $批次.每31秒最多搜索次数 $批次.更新状态
                 try {
                     $响应 = Invoke-SauceNAO搜索 $批次.客户端 $批次.密钥 $本地信息.样本
                     break
@@ -178,20 +214,21 @@ function Invoke-单图找回 {
                     return $结果
                 }
                 catch [Net.Http.HttpRequestException] {
-                    if ($_.Exception.StatusCode -ne [Net.HttpStatusCode]::TooManyRequests) {
+                    $状态码 = [int]$_.Exception.StatusCode
+                    if ($状态码 -notin 429, 521) {
                         $结果.状态 = '搜索停止'
                         $结果.说明 = $_.Exception.Message
                         return $结果
                     }
-                    if ($_.Exception.Data['SauceNAO每日限额'] -eq $true) {
+                    if ($状态码 -eq 429 -and $_.Exception.Data['SauceNAO每日限额'] -eq $true) {
                         $结果.状态 = '搜索停止'
                         $结果.说明 = "SauceNAO 每日搜索额度已耗尽。$($_.Exception.Message)"
                         return $结果
                     }
-                    $提示 = "SauceNAO 返回 HTTP 429，等待 $重试间隔秒 秒后重试"
+                    $提示 = "SauceNAO 返回 HTTP $状态码，等待 $重试间隔秒 秒后重试"
                     Write-Progress -Activity 'SauceNao 搜索下载' -Status $提示
                     if ($批次.更新状态) { & $批次.更新状态 $提示 }
-                    Write-Verbose "SauceNAO 返回 HTTP 429，将在 $重试间隔秒 秒后重试。"
+                    Write-Verbose "SauceNAO 返回 HTTP $状态码，将在 $重试间隔秒 秒后重试。"
                     Start-Sleep -Seconds $重试间隔秒
                     $重试间隔秒++
                 }
@@ -211,10 +248,16 @@ function Invoke-单图找回 {
             $缓存 | Add-Member -NotePropertyName 图站记录 -NotePropertyValue @() -Force
         }
         $策略 = "$($批次.最小相似度)|$($批次.最小宽度)|$($批次.最小高度)"
-        $记录 = Get-已有原图 $缓存 $相对路径 $目录 $批次.最小相似度 $本地信息 $批次.最小宽度 $批次.最小高度
-        if ($记录) { $结果.状态 = '已存在' }
+        $候选列表 = @(Get-搜图候选 $缓存.results $批次.最小相似度)
+        $有未完成多页作品 = $false
+        foreach ($候选 in $候选列表) {
+            $候选缓存 = Get-图站候选缓存 $缓存 $候选 $策略
+            if ($候选.图站 -eq 'Pixiv' -and $候选缓存.页数 -gt 1 -and
+                @($候选缓存.已完成页).Count -lt $候选缓存.页数) { $有未完成多页作品 = $true; break }
+        }
+        $记录组 = @(Get-已有原图 $缓存 $相对路径 $目录 $批次.最小相似度 $本地信息 $批次.最小宽度 $批次.最小高度)
+        if ($记录组.Count -and !$有未完成多页作品) { $结果.状态 = '已存在' }
         else {
-            $候选列表 = @(Get-搜图候选 $缓存.results $批次.最小相似度)
             if (!$候选列表.Count) {
                 $结果.状态 = '未匹配'
                 $结果.说明 = '没有达到相似度要求且受支持的图站。'
@@ -224,16 +267,16 @@ function Invoke-单图找回 {
             $有未解决候选 = $false
             foreach ($候选 in $候选列表) {
                 $候选缓存 = Get-图站候选缓存 $缓存 $候选 $策略
+                $已完成页 = [int[]]@()
+                $旧归档组 = @()
                 if ($候选缓存) {
-                    if ($候选缓存.状态 -eq '已下载' -and $候选缓存.归档) {
-                        $已存文件 = [IO.Path]::Combine($目录, $候选缓存.归档.文件名)
-                        if ([IO.File]::Exists($已存文件) -and (Get-FileHash -LiteralPath $已存文件).Hash -eq $候选缓存.归档.摘要) {
-                            $记录 = $候选缓存.归档
-                            break
-                        }
-                    }
-                    elseif ($候选缓存.状态 -eq '无更大图') { continue }
-                    elseif ($候选缓存.状态 -eq '访问失败') {
+                    $已完成页 = [int[]]@($候选缓存.已完成页)
+                    $旧归档组 = @($候选缓存.归档组 | Where-Object { $_ })
+                    if ($旧归档组.Count) { $记录组 = $旧归档组 }
+                    $已有完整结果 = $候选缓存.页数 -gt 0 -and $已完成页.Count -ge $候选缓存.页数
+                    if ($已有完整结果 -and $记录组.Count) { break }
+                    if ($已有完整结果 -and $候选缓存.状态 -eq '无更大图') { continue }
+                    if ($已有完整结果 -and $候选缓存.状态 -eq 'HTTP404') {
                         $失败说明.Add($候选缓存.说明)
                         continue
                     }
@@ -241,14 +284,24 @@ function Invoke-单图找回 {
                 $有未解决候选 = $true
                 Write-Verbose "尝试 $($候选.图站) 作品 $($候选.编号)，相似度 $($候选.相似度)%。"
                 $网络重试秒 = 1L
+                $写页缓存 = {
+                    param($归档项, $完成组, $总页数, $说明组)
+                    $说明 = $说明组 -join '；'
+                    $状态 = if ($归档项) { '已下载' } elseif ($说明 -match 'HTTP404\|') { 'HTTP404' } elseif (!$说明组.Count) { '无更大图' } else { '访问失败' }
+                    Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 $状态 $说明 $归档项 ([int[]]$完成组) $总页数
+                }
                 while ($true) {
                     try {
-                        $记录 = Save-候选原图 $批次.客户端 $候选 $本地信息 $相对路径 $目录 $批次.最小宽度 $批次.最小高度
-                        if ($记录) {
-                            Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 '已下载' '' $记录
-                            break
+                        $下载结果 = Save-候选原图 $批次.客户端 $候选 $本地信息 $相对路径 $目录 $批次.最小宽度 $批次.最小高度 $已完成页 $写页缓存
+                        $记录组 = $旧归档组 + @($下载结果.归档组)
+                        if ($下载结果.说明) { $失败说明.Add($下载结果.说明) }
+                        $候选缓存 = Get-图站候选缓存 $缓存 $候选 $策略
+                        if ($候选缓存.归档组) { $记录组 = @($候选缓存.归档组 | Where-Object { $_ }) }
+                        $完成数 = @($候选缓存.已完成页).Count
+                        if ($下载结果.页数 -gt 0 -and $完成数 -ge $下载结果.页数) {
+                            $状态 = if ($记录组.Count) { '已下载' } else { '无更大图' }
+                            Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 $状态 ($失败说明 -join '；') $记录组 $候选缓存.已完成页 $下载结果.页数
                         }
-                        Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 '无更大图' '候选未达到尺寸或版本增大条件。' $null
                         break
                     }
                     catch {
@@ -263,16 +316,20 @@ function Invoke-单图找回 {
                         }
                         $说明 = "$($候选.图站) $($候选.编号)：$($_.Exception.Message)"
                         $失败说明.Add($说明)
-                        try { Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 '访问失败' $说明 $null }
-                        catch { Write-Verbose "写入图站访问失败缓存失败：$($_.Exception.Message)" }
+                        $状态码 = Get-HTTP错误状态 $_.Exception
+                        if ($状态码 -eq 404 -or $_.Exception.Message -like 'HTTP404|*') {
+                            $404说明 = $说明 -replace '^.*?HTTP404\|', ''
+                            try { Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 'HTTP404' $404说明 $null $已完成页 1 }
+                            catch { Write-Verbose "写入HTTP404缓存失败：$($_.Exception.Message)" }
+                        }
                         Write-Verbose $失败说明[-1]
                         break
                     }
                 }
-                if ($记录) { break }
+                if ($记录组.Count) { break }
             }
             $结果.说明 = $失败说明 -join '；'
-            if (!$记录) {
+            if (!$记录组.Count) {
                 if (!$失败说明.Count -and !$有未解决候选) {
                     $结果.状态 = '无更大图'
                     $结果.说明 = '当前策略下的图站结果已缓存，均未找到合格版本。'
@@ -287,16 +344,17 @@ function Invoke-单图找回 {
                 return $结果
             }
             $结果.状态 = '已下载'
-            $缓存.归档 = @($缓存.归档 | Where-Object 源文件 -NE $相对路径) + @($记录)
+            $缓存.归档 = @($缓存.归档 | Where-Object 源文件 -NE $相对路径) + @($记录组)
             try { Save-搜索缓存 $缓存路径 $缓存 }
             catch { Write-Warning "已保存原图，但未能更新缓存：$($_.Exception.Message)" }
         }
-        $结果.图站 = $记录.图站
-        $结果.相似度 = $记录.相似度
-        $结果.作品地址 = $记录.作品地址
-        $结果.原图宽度 = $记录.宽度
-        $结果.原图高度 = $记录.高度
-        $结果.输出文件 = [IO.Path]::Combine($目录, $记录.文件名)
+        $首条记录 = $记录组[0]
+        $结果.图站 = $首条记录.图站
+        $结果.相似度 = $首条记录.相似度
+        $结果.作品地址 = $首条记录.作品地址
+        $结果.原图宽度 = $首条记录.宽度
+        $结果.原图高度 = $首条记录.高度
+        $结果.输出文件 = @($记录组 | ForEach-Object { [IO.Path]::Combine($目录, $_.文件名) }) -join '；'
     }
     catch { $结果.说明 = $_.Exception.Message }
     $结果
@@ -328,7 +386,7 @@ function Save-SauceNAO原图 {
     .DESCRIPTION
     接受目录、图片文件或两者混合的路径数组。默认递归扫描指定目录，依完整路径顺序逐张处理图片，每张处理完成后立即开始下一张。默认以最低 85% 的相似度筛选 SauceNAO 结果，按相似度从高到低尝试 Pixiv、Danbooru、Gelbooru、yande.re、Konachan 和 Safebooru 的公开原图接口。
 
-    只保存第一个满足条件的候选。实际宽度和高度均须达到指定下限。在此前提下，总像素数大于本地图，或者总像素数相同但实际文件字节数更多，才视为合格。源文件始终只读。输出保留源目录层级，不覆盖不同内容的同名文件。重复运行可复用搜索缓存，已有下载也必须符合当前条件。
+    实际宽度和高度均须达到指定下限。在此基础上，总像素数大于本地图，或者总像素数相同但实际文件字节数更多，才视为合格。每个候选作品会检查其可用页面；Pixiv 索引名含 pN 时只检查命中页，未提供命中页码时逐页检查并下载所有合格页面，页面进度按页缓存以支持续跑。候选缓存会保留已下载结果；失败记录只保留确认无更大图和明确返回 HTTP 404 的结果，HTTP 429、HTTP 521及其他未知错误不缓存，后续运行会重新尝试。源文件始终只读。输出保留源目录层级，不覆盖不同内容的同名文件。重复运行可复用搜索缓存，已有下载也必须符合当前条件。
 
     .PARAMETER 源路径
     一个或多个已有的本地目录或图片文件路径，支持位置参数 0，按字面匹配而不展开通配符。目录输入保留其下的子目录结构，直接指定的文件输出到目标目录根层。重复文件只处理一次，归档位置由首次匹配它的源路径决定。显式指定的源路径不能与目标目录相同，也不能位于目标目录内。显式指定的值会被记住，后续省略时自动使用。
@@ -338,6 +396,9 @@ function Save-SauceNAO原图 {
 
     .PARAMETER 密钥
     SauceNAO API Key，接受普通字符串。显式指定时立即转换为 SecureString，并通过当前 Windows 用户的 DPAPI 加密记忆；省略时优先读取 SAUCENAO_API_KEY 环境变量，其次使用已记忆的密钥。不将明文密钥写入设置或缓存。直接将字面量写在命令行中可能留在命令历史里。
+
+    .PARAMETER 每31秒最多搜索次数
+    每个 31 秒共享窗口允许发起的新 SauceNAO 搜索次数，必须是正整数，首次默认 4。显式指定的值会被记住；达到次数后自动等待窗口释放。
 
     .PARAMETER 最小相似度
     接受的 SauceNAO 最低相似度百分比，范围为 0 至 100，首次默认 85。显式指定的值会被记住。降低阈值可能增加误匹配。
@@ -399,13 +460,13 @@ function Save-SauceNAO原图 {
 
     除 -刷新搜索 和 PowerShell 通用参数外，显式指定的参数会自动记忆，后续省略时使用上次值。-不递归 也会记住显式开关状态，可用 -不递归:$false 记住关闭。
 
-    新搜索自动遵守 SauceNAO 的限制，每 31 秒最多发起 4 次。达到上限时进度状态显示等待剩余时间，搜索缓存命中不占用额度。SauceNAO 返回 HTTP 429 时无限重试，第一次等待 1 秒，之后每次增加 1 秒；进度状态显示下次重试间隔，每次重试都重新经过限流器。-刷新搜索只影响当前调用，不改变此限流规则。
+    新搜索自动遵守 SauceNAO 的限制，每 31 秒最多发起的次数由 -每31秒最多搜索次数决定，首次默认 4。达到上限时进度状态显示等待剩余时间，搜索缓存命中不占用额度。SauceNAO 返回短时 HTTP 429 或 HTTP 521 时无限重试，第一次等待 1 秒，之后每次增加 1 秒，不设等待上限；进度状态显示下次重试间隔，每次重试都重新经过限流器。每日额度耗尽的429仍会停止批次。-刷新搜索只影响当前调用，不改变此限流规则。
 
     SauceNAO 图片级错误会显示在当前图片行并继续处理下一张。API 消息表示短时或每日额度耗尽时，会显示“搜索停止”和具体原因，然后停止批次。
 
     参数设置保存在当前 Windows 用户的 LocalAppData\SauceNao搜索下载\设置.json。API Key 使用当前用户 DPAPI 加密后保存；更改 Windows 用户后需重新输入密钥。-WhatIf 不保存新设置。
 
-    实际搜索会将最长边不超过 1024 像素的首帧 JPEG 样本上传给 SauceNAO，上传名为 image.jpg。仅处理允许上传和下载的图片。
+    实际搜索会将最长边不超过 1024 像素的首帧 JPEG 样本上传给 SauceNAO，上传名为 image.jpg。Pixiv 报错中的作品 URL 为 https://www.pixiv.net/artworks/<作品ID>；模块读取页面列表使用 https://www.pixiv.net/ajax/illust/<作品ID>/pages。仅处理允许上传和下载的图片。
 
     总像素数指实际宽度乘以实际高度；文件字节数只用于总像素数相同的情况。更大不代表画质更清晰，也不保证是全部图站中最大的版本。每次搜索请求 16 条结果，单张下载上限为 128 MiB，不绕过登录、付费或人机验证。
 
@@ -419,6 +480,7 @@ function Save-SauceNAO原图 {
         [Parameter(Position = 0)][ValidateNotNullOrEmpty()][string[]]$源路径,
         [Parameter(Position = 1)][ValidateNotNullOrEmpty()][string]$目标目录,
         [string]$密钥,
+        [ValidateRange(1, 20][int]$每31秒最多搜索次数,
         [ValidateRange(0, 100)][double]$最小相似度,
         [ValidateRange(0, 2147483647)][int]$最小宽度,
         [ValidateRange(0, 2147483647)][int]$最小高度,
@@ -430,7 +492,7 @@ function Save-SauceNAO原图 {
     $参数记忆 = Get-用户设置
     $设置 = $参数记忆.值
     $绑定参数 = $PSBoundParameters
-    foreach ($名称 in @('源路径', '目标目录', '最小相似度', '最小宽度', '最小高度')) {
+    foreach ($名称 in @('源路径', '目标目录', '每31秒最多搜索次数', '最小相似度', '最小宽度', '最小高度')) {
         if ($绑定参数.ContainsKey($名称)) { $设置 | Add-Member -NotePropertyName $名称 -NotePropertyValue $绑定参数[$名称] -Force }
     }
     if ($绑定参数.ContainsKey('不递归')) { $设置 | Add-Member -NotePropertyName 不递归 -NotePropertyValue ([bool]$不递归) -Force }
@@ -444,6 +506,9 @@ function Save-SauceNAO原图 {
     if (!$参数记忆.值.目标目录 -and !$绑定参数.ContainsKey('目标目录')) { throw '首次运行必须提供 -目标目录。' }
     if (!$绑定参数.ContainsKey('源路径')) { $源路径 = [string[]]$设置.源路径 }
     if (!$绑定参数.ContainsKey('目标目录')) { $目标目录 = [string]$设置.目标目录 }
+    if (!$绑定参数.ContainsKey('每31秒最多搜索次数')) {
+        $每31秒最多搜索次数 = if ($null -ne $设置.每31秒最多搜索次数) { [int]$设置.每31秒最多搜索次数 } else { 4 }
+    }
     if (!$绑定参数.ContainsKey('最小相似度')) { $最小相似度 = if ($null -ne $设置.最小相似度) { [double]$设置.最小相似度 } else { 85.0 } }
     if (!$绑定参数.ContainsKey('最小宽度')) { $最小宽度 = if ($null -ne $设置.最小宽度) { [int]$设置.最小宽度 } else { 0 } }
     if (!$绑定参数.ContainsKey('最小高度')) { $最小高度 = if ($null -ne $设置.最小高度) { [int]$设置.最小高度 } else { 0 } }
@@ -489,6 +554,7 @@ function Save-SauceNAO原图 {
     $数量 = $图片列表.Count
     $设置 | Add-Member -NotePropertyName 源路径 -NotePropertyValue ([string[]]$源路径) -Force
     $设置 | Add-Member -NotePropertyName 目标目录 -NotePropertyValue $目标目录 -Force
+    $设置 | Add-Member -NotePropertyName 每31秒最多搜索次数 -NotePropertyValue $每31秒最多搜索次数 -Force
     $设置 | Add-Member -NotePropertyName 最小相似度 -NotePropertyValue $最小相似度 -Force
     $设置 | Add-Member -NotePropertyName 最小宽度 -NotePropertyValue $最小宽度 -Force
     $设置 | Add-Member -NotePropertyName 最小高度 -NotePropertyValue $最小高度 -Force
@@ -499,6 +565,7 @@ function Save-SauceNAO原图 {
         目标目录 = $目标目录
         缓存目录 = [IO.Path]::Combine($目标目录, '.SauceNAO', '搜索缓存')
         密钥 = $安全密钥
+        每31秒最多搜索次数 = $每31秒最多搜索次数
         最小相似度 = $最小相似度
         最小宽度 = $最小宽度
         最小高度 = $最小高度

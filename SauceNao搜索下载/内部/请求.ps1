@@ -31,12 +31,30 @@ function Invoke-图像请求 {
         if (!$响应.IsSuccessStatusCode) {
             $状态码 = [int]$响应.StatusCode
             $说明 = "请求 $($地址.Host) 失败（HTTP $状态码）。"
-            if ($响应.Headers.RetryAfter) { $说明 += " Retry-After: $($响应.Headers.RetryAfter)" }
+            if ($状态码 -in 429, 521) {
+                $头值 = {
+                    param([string]$名称)
+                    $值组 = $null
+                    if ($响应.Headers.TryGetValues($名称, [ref]$值组)) { return ($值组 -join ',') }
+                    if ($响应.Content.Headers.TryGetValues($名称, [ref]$值组)) { return ($值组 -join ',') }
+                }
+                $retryAfter = & $头值 'Retry-After'
+                $cfRay = & $头值 'CF-Ray'
+                $server = & $头值 'Server'
+                $contentType = [string]$响应.Content.Headers.ContentType.MediaType
+                $正文摘要 = ''
+                try {
+                    $正文 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
+                    $正文摘要 = (($正文 -replace '[\r\n\t]+', ' ') -replace '\s{2,}', ' ').Trim()
+                    if ($正文摘要.Length -gt 1200) { $正文摘要 = $正文摘要.Substring(0, 1200) + '…' }
+                }
+                catch { $正文摘要 = "读取响应正文失败：$($_.Exception.Message)" }
+                $说明 += " URL=$($地址.AbsoluteUri); Content-Type=$contentType; Server=$server; CF-Ray=$cfRay; Retry-After=$retryAfter; Body=$正文摘要"
+            }
             if ($表单 -and $状态码 -in 401, 402, 403, 429) {
                 $每日限额 = $false
                 if ($状态码 -eq 429 -and $地址.Host -eq 'saucenao.com') {
                     try {
-                        $正文 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
                         $数据 = ConvertFrom-Json -InputObject $正文 -ErrorAction Stop
                         $说明文本 = [string]$数据.header.message
                         $每日限额 = $说明文本 -match '(?i)daily|24\s*hour|long.?limit'
@@ -48,7 +66,7 @@ function Invoke-图像请求 {
                 $异常.Data['SauceNAO每日限额'] = $每日限额
                 throw $异常
             }
-            throw $说明
+            throw [Net.Http.HttpRequestException]::new($说明, $null, $响应.StatusCode)
         }
         if (!$保存路径) {
             $正文 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
@@ -58,6 +76,10 @@ function Invoke-图像请求 {
         }
 
         $长度 = $响应.Content.Headers.ContentLength
+        $媒体类型 = [string]$响应.Content.Headers.ContentType.MediaType
+        if (!$媒体类型.StartsWith('image/', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "原图地址返回的不是图片内容（Content-Type: $媒体类型）。"
+        }
         if ($长度 -gt 128MB) { throw '原图超过 128 MiB。' }
         $输入流 = $响应.Content.ReadAsStreamAsync($取消.Token).GetAwaiter().GetResult()
         $输出流 = [IO.File]::Open($保存路径, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
