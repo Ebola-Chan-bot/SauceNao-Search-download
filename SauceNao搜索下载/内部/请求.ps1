@@ -1,6 +1,6 @@
 using namespace System.Net.Http
 
-$script:搜索重试状态码 = 429, 500, 521
+$script:搜索重试状态码 = 429, 500, 502, 521
 
 function New-图像客户端 {
     $处理器 = [HttpClientHandler]::new()
@@ -28,13 +28,85 @@ function Get-诊断地址 {
     $公开地址.Uri.AbsoluteUri
 }
 
+function Get-错误正文 {
+    param($响应, $取消)
+
+    if ($响应.Content.Headers.ContentType.MediaType -match '^(image/|video/|application/octet-stream)') { return }
+    if ($响应.Content.Headers.ContentLength -gt 8MB) { return }
+    $流 = $响应.Content.ReadAsStreamAsync($取消.Token).GetAwaiter().GetResult()
+    $缓冲 = [IO.MemoryStream]::new()
+    try {
+        $字节 = [byte[]]::new(16384)
+        while (($长度 = $流.ReadAsync($字节, 0, $字节.Length, $取消.Token).GetAwaiter().GetResult()) -gt 0) {
+            if ($缓冲.Length + $长度 -gt 8MB) { return }
+            $缓冲.Write($字节, 0, $长度)
+        }
+        $编码 = [Text.Encoding]::UTF8
+        $字符集 = $响应.Content.Headers.ContentType.CharSet
+        if ($字符集) { $编码 = [Text.Encoding]::GetEncoding($字符集.Trim('"')) }
+        $编码.GetString($缓冲.GetBuffer(), 0, [int]$缓冲.Length).TrimStart([char]0xFEFF)
+    }
+    finally { $缓冲.Dispose() }
+}
+
+function Write-请求错误日志 {
+    param($上下文, $请求, $响应, $正文, [Exception]$异常)
+
+    if (!$上下文) { return }
+    try {
+        $响应头 = [ordered]@{}
+        $状态码 = $null
+        $正文说明 = $null
+        if ($响应) {
+            $状态码 = [int]$响应.StatusCode
+            foreach ($头 in $响应.Headers, $响应.Content.Headers) {
+                foreach ($项 in $头) {
+                    if ($项.Key -in 'CF-Ray','Server','Date','Retry-After','Content-Type','Content-Length','Content-Encoding','CF-Cache-Status','cf-mitigated','X-Request-Id') {
+                        $响应头[$项.Key] = $项.Value -join ', '
+                    }
+                }
+            }
+            if ($null -eq $正文) { $正文说明 = '二进制内容、正文不可读或超过 8 MiB' }
+        }
+        $记录 = [ordered]@{
+            时间 = [DateTimeOffset]::Now.ToString('o')
+            源文件 = $上下文.源文件
+            方法 = $请求.Method.Method
+            URL = Get-诊断地址 $请求.RequestUri
+            重试次数 = $上下文.重试次数
+            HTTP状态码 = $状态码
+            响应头 = $响应头
+            错误 = $异常.Message
+            响应正文 = $正文
+            正文说明 = $正文说明
+        }
+        if ($上下文.密钥 -and $上下文.密钥.Length) {
+            $密钥文本 = [Net.NetworkCredential]::new('', $上下文.密钥).Password.Trim()
+            if ($密钥文本) {
+                foreach ($字段组 in $记录, $响应头) {
+                    foreach ($字段 in @($字段组.Keys)) {
+                        if ($字段组[$字段] -is [string]) {
+                            $字段组[$字段] = $字段组[$字段].Replace($密钥文本, '[已隐藏]')
+                        }
+                    }
+                }
+            }
+        }
+        $行 = ConvertTo-Json -InputObject $记录 -Depth 5 -Compress
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($上下文.路径))
+        [IO.File]::AppendAllText($上下文.路径, $行 + [Environment]::NewLine)
+    }
+    catch { Write-Warning '请求错误日志写入失败，原请求仍按既有策略处理。' -WarningAction Continue }
+}
+
 function Invoke-图像请求 {
-    param($客户端, [uri]$地址, [uri]$来源, [HttpContent]$表单, [string]$保存路径, [switch]$原文)
+    param($客户端, [uri]$地址, [uri]$来源, [HttpContent]$表单, [string]$保存路径, [switch]$原文, [scriptblock]$校验响应)
 
     $方法 = if ($表单) { [HttpMethod]::Post } else { [HttpMethod]::Get }
     $请求 = [HttpRequestMessage]::new($方法, $地址)
     $取消 = [Threading.CancellationTokenSource]::new()
     $响应 = $null
+    $正文 = $null
     try {
         $请求.Headers.Referrer = $来源
         $请求.Content = $表单
@@ -47,13 +119,17 @@ function Invoke-图像请求 {
         $响应 = $客户端.SendAsync($请求, $模式, $取消.Token).GetAwaiter().GetResult()
         $验证标记 = $null
         $需要验证 = $响应.Headers.TryGetValues('cf-mitigated', [ref]$验证标记) -and $验证标记 -contains 'challenge'
+        $媒体类型 = [string]$响应.Content.Headers.ContentType.MediaType
+        if (!$响应.IsSuccessStatusCode -or $需要验证 -or ($保存路径 -and $媒体类型 -notlike 'image/*')) {
+            try { $正文 = Get-错误正文 $响应 $取消 }
+            catch { $正文 = $null }
+        }
         if (!$响应.IsSuccessStatusCode -or $需要验证) {
             $状态码 = [int]$响应.StatusCode
             $说明 = "请求 $($地址.Host) 失败（HTTP $状态码）。"
             if (!$需要验证 -and $状态码 -eq 403 -and !$保存路径 -and $响应.Content.Headers.ContentType.MediaType -eq 'text/html' -and
                 $响应.Headers.Server -match 'cloudflare') {
-                $网页 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
-                $需要验证 = $网页 -match '<title>\s*Just a moment\.{3}\s*</title>'
+                $需要验证 = $正文 -match '<title>\s*Just a moment\.{3}\s*</title>'
             }
             if ($需要验证) { $说明 += 'Cloudflare 要求浏览器验证。' }
             $说明 += " URL=$(Get-诊断地址 $地址)"
@@ -68,13 +144,13 @@ function Invoke-图像请求 {
                 $cfRay = & $头值 'CF-Ray'
                 $server = & $头值 'Server'
                 $contentType = [string]$响应.Content.Headers.ContentType.MediaType
-                $正文摘要 = ''
-                try {
-                    $正文 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
-                    $正文摘要 = (($正文 -replace '[\r\n\t]+', ' ') -replace '\s{2,}', ' ').Trim()
-                    if ($正文摘要.Length -gt 1200) { $正文摘要 = $正文摘要.Substring(0, 1200) + '…' }
+                $正文摘要 = [string]$正文
+                if ($表单 -and $客户端.日志上下文.密钥) {
+                    $密钥文本 = [Net.NetworkCredential]::new('', $客户端.日志上下文.密钥).Password.Trim()
+                    if ($密钥文本) { $正文摘要 = $正文摘要.Replace($密钥文本, '[已隐藏]') }
                 }
-                catch { $正文摘要 = "读取响应正文失败：$($_.Exception.Message)" }
+                $正文摘要 = ($正文摘要 -replace '\s+', ' ').Trim()
+                if ($正文摘要.Length -gt 1200) { $正文摘要 = $正文摘要.Substring(0, 1200) + '…' }
                 $说明 += "; Content-Type=$contentType; Server=$server; CF-Ray=$cfRay; Retry-After=$retryAfter; Body=$正文摘要"
             }
             if ($表单 -and $状态码 -in 401, 402, 403, 429) {
@@ -84,9 +160,10 @@ function Invoke-图像请求 {
                         $数据 = ConvertFrom-Json -InputObject $正文 -ErrorAction Stop
                         $说明文本 = [string]$数据.header.message
                         $每日限额 = $说明文本 -match '(?i)daily|24\s*hour|long.?limit'
+                        if ($密钥文本) { $说明文本 = $说明文本.Replace($密钥文本, '[已隐藏]') }
                         if (![string]::IsNullOrWhiteSpace($说明文本)) { $说明 += " SauceNAO: $($说明文本.Trim())" }
                     }
-                    catch { Write-Verbose "无法解析 SauceNAO 429 响应正文：$($_.Exception.Message)" }
+                    catch { Write-Verbose '无法解析 SauceNAO 429 响应正文。' }
                 }
                 if (!$需要验证) { $说明 += ' 请检查 SauceNAO 密钥或额度。' }
                 $异常 = [Net.Http.HttpRequestException]::new($说明, $null, $响应.StatusCode)
@@ -95,7 +172,6 @@ function Invoke-图像请求 {
             }
             throw [Net.Http.HttpRequestException]::new($说明, $null, $响应.StatusCode)
         }
-        $媒体类型 = [string]$响应.Content.Headers.ContentType.MediaType
         if (!$保存路径) {
             $正文 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
             if ($媒体类型 -eq 'text/html' -and $响应.Headers.Server -match 'cloudflare' -and
@@ -103,8 +179,10 @@ function Invoke-图像请求 {
                 throw "Cloudflare 要求浏览器验证。 URL=$(Get-诊断地址 $地址)"
             }
             if ($原文) { return $正文 }
-            try { return ConvertFrom-Json -InputObject $正文 -ErrorAction Stop }
+            try { $数据 = ConvertFrom-Json -InputObject $正文 -ErrorAction Stop }
             catch { throw "$($地址.Host) 未返回有效的 JSON。 URL=$(Get-诊断地址 $地址)" }
+            if ($校验响应) { & $校验响应 $数据 }
+            return $数据
         }
 
         $长度 = $响应.Content.Headers.ContentLength
@@ -124,7 +202,11 @@ function Invoke-图像请求 {
         }
         finally { $输出流.Dispose() }
     }
-    catch [OperationCanceledException] { throw [TimeoutException]::new("请求 $($地址.Host) 超时。") }
+    catch {
+        Write-请求错误日志 $客户端.日志上下文 $请求 $响应 $正文 $_.Exception
+        if ($_.Exception.GetBaseException() -is [OperationCanceledException]) { throw [TimeoutException]::new("请求 $($地址.Host) 超时。") }
+        throw
+    }
     finally {
         if ($响应) { $响应.Dispose() }
         $请求.Dispose()
@@ -144,7 +226,14 @@ function Invoke-SauceNAO搜索 {
         $文件 = [ByteArrayContent]::new($样本)
         $文件.Headers.ContentType = [Headers.MediaTypeHeaderValue]::new('image/jpeg')
         $表单.Add($文件, 'file', 'image.jpg')
-        $响应 = Invoke-图像请求 $客户端 'https://saucenao.com/search.php' -表单 $表单
+        $响应 = Invoke-图像请求 $客户端 'https://saucenao.com/search.php' -表单 $表单 -校验响应 ${function:Assert-SauceNAO响应}
+        [pscustomobject]@{ results = $响应.results }
+    }
+    finally { $表单.Dispose() }
+}
+
+function Assert-SauceNAO响应 {
+        param($响应)
         if ($null -eq $响应.header.status) { throw 'SauceNAO 响应缺少状态。' }
         if ([int]$响应.header.status -ne 0) {
             $消息 = [string]$响应.header.message
@@ -159,7 +248,4 @@ function Invoke-SauceNAO搜索 {
             throw [InvalidOperationException]::new($说明)
         }
         if ($响应.results -isnot [array]) { throw 'SauceNAO 响应缺少结果列表。' }
-        [pscustomobject]@{ results = $响应.results }
-    }
-    finally { $表单.Dispose() }
 }

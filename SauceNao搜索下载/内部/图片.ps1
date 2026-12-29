@@ -1,7 +1,21 @@
 Add-Type -AssemblyName PresentationCore
 
+function Get-文件来源地址 {
+    param([string]$路径)
+
+    $来源 = @{}
+    foreach ($行 in (Get-Content -LiteralPath $路径 -Stream Zone.Identifier -ErrorAction SilentlyContinue)) {
+        if ($行 -notmatch '^(HostUrl|ReferrerUrl)=(.+)$') { continue }
+        $地址 = $null
+        if ([uri]::TryCreate($Matches[2].TrimEnd([char]0), [UriKind]::Absolute, [ref]$地址) -and $地址.Scheme -in 'http', 'https') {
+            $来源[$Matches[1]] = Get-诊断地址 $地址
+        }
+    }
+    $来源.HostUrl ?? $来源.ReferrerUrl
+}
+
 function Get-图片信息 {
-    param([string]$路径, [switch]$生成样本)
+    param([string]$路径, [switch]$生成样本, [uri]$请求地址)
 
     $文件流 = [IO.File]::OpenRead($路径)
     try {
@@ -13,7 +27,9 @@ function Get-图片信息 {
             if ($探测文本 -match '(?is)^<(?:!doctype\s+html|html\b)' -or $探测文本 -match '(?is)<title>\s*429\s+Too\s+Many\s+Requests') {
                 $标题 = [regex]::Match($探测文本, '(?is)<title>\s*(?<title>.*?)\s*</title>').Groups['title'].Value.Trim()
                 if (!$标题) { $标题 = 'HTML 错误页面' }
-                throw "文件扩展名是图片，但文件内容是 $标题；它不是图片文件，请删除或重新获取原图。"
+                $定位 = if ($请求地址) { "请求 URL=$(Get-诊断地址 $请求地址)" }
+                else { "来源 URL=$((Get-文件来源地址 $路径) ?? '文件未记录')" }
+                throw "文件内容是 HTML 页面（$标题），不是图片，请重新获取原图。 $定位"
             }
             $文件流.Position = 0
         }

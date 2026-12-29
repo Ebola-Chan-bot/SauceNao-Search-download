@@ -149,7 +149,7 @@ function Get-图站原图 {
             $页面请求 = [uri]$作品地址
             $网页 = Invoke-图像请求 $客户端 $页面请求 -原文
             $原图 = Get-页面原图地址 $网页 $页面请求 'Gelbooru'
-            if (!$原图) { throw '作品页面中没有找到原图链接。' }
+            if (!$原图) { throw "作品页面中没有找到原图链接。 URL=$(Get-诊断地址 $页面请求)" }
             $媒体域名 = 'gelbooru.com'
         }
         { $_ -in 'yande.re', 'Konachan' } {
@@ -171,7 +171,7 @@ function Get-图站原图 {
                 else { $页面请求 = [uri]$作品地址 }
                 $网页 = Invoke-图像请求 $客户端 $页面请求 -原文
                 $原图 = Get-页面原图地址 $网页 $页面请求 'Konachan'
-                if (!$原图) { throw '作品页面中没有找到原图链接。' }
+                if (!$原图) { throw "作品页面中没有找到原图链接。 URL=$(Get-诊断地址 $页面请求)" }
                 $媒体域名 = $页面请求.IdnHost
             }
         }
