@@ -115,6 +115,21 @@ function Save-图站候选缓存 {
     Save-搜索缓存 $缓存路径 $缓存
 }
 
+function Test-瞬态网络错误 {
+    param([Exception]$异常)
+
+    $当前异常 = $异常
+    while ($当前异常) {
+        if ($当前异常 -is [Net.Sockets.SocketException] -or $当前异常 -is [TimeoutException]) { return $true }
+        if ($当前异常 -is [Net.Http.HttpRequestException]) {
+            $状态码 = [object]$当前异常.StatusCode
+            if ($null -eq $状态码) { return $true }
+        }
+        $当前异常 = $当前异常.InnerException
+    }
+    $false
+}
+
 function Invoke-单图找回 {
     param([IO.FileInfo]$图片, [string]$相对路径, $批次)
 
@@ -225,21 +240,36 @@ function Invoke-单图找回 {
                 }
                 $有未解决候选 = $true
                 Write-Verbose "尝试 $($候选.图站) 作品 $($候选.编号)，相似度 $($候选.相似度)%。"
-                try {
-                    $记录 = Save-候选原图 $批次.客户端 $候选 $本地信息 $相对路径 $目录 $批次.最小宽度 $批次.最小高度
-                    if ($记录) {
-                        Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 '已下载' '' $记录
+                $网络重试秒 = 1L
+                while ($true) {
+                    try {
+                        $记录 = Save-候选原图 $批次.客户端 $候选 $本地信息 $相对路径 $目录 $批次.最小宽度 $批次.最小高度
+                        if ($记录) {
+                            Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 '已下载' '' $记录
+                            break
+                        }
+                        Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 '无更大图' '候选未达到尺寸或版本增大条件。' $null
                         break
                     }
-                    Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 '无更大图' '候选未达到尺寸或版本增大条件。' $null
+                    catch {
+                        if (Test-瞬态网络错误 $_.Exception) {
+                            $提示 = "$($候选.图站) $($候选.编号) 网络暂不可达，等待 $网络重试秒 秒后重试"
+                            Write-Progress -Activity 'SauceNao 搜索下载' -Status $提示
+                            if ($批次.更新状态) { & $批次.更新状态 $提示 }
+                            Write-Verbose "$提示：$($_.Exception.Message)"
+                            Start-Sleep -Seconds $网络重试秒
+                            $网络重试秒++
+                            continue
+                        }
+                        $说明 = "$($候选.图站) $($候选.编号)：$($_.Exception.Message)"
+                        $失败说明.Add($说明)
+                        try { Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 '访问失败' $说明 $null }
+                        catch { Write-Verbose "写入图站访问失败缓存失败：$($_.Exception.Message)" }
+                        Write-Verbose $失败说明[-1]
+                        break
+                    }
                 }
-                catch {
-                    $说明 = "$($候选.图站) $($候选.编号)：$($_.Exception.Message)"
-                    $失败说明.Add($说明)
-                    try { Save-图站候选缓存 $缓存 $缓存路径 $候选 $策略 '访问失败' $说明 $null }
-                    catch { Write-Verbose "写入图站访问失败缓存失败：$($_.Exception.Message)" }
-                    Write-Verbose $失败说明[-1]
-                }
+                if ($记录) { break }
             }
             $结果.说明 = $失败说明 -join '；'
             if (!$记录) {
