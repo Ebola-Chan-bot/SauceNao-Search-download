@@ -568,7 +568,7 @@ function Save-SauceNAO原图 {
     $目标目录 = [IO.Path]::TrimEndingDirectorySeparator($PSCmdlet.GetUnresolvedProviderPathFromPSPath($目标目录))
     if ([IO.File]::Exists($目标目录)) { throw "目标目录是一个文件：$目标目录" }
     $目标前缀 = $目标目录.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-    $格式 = '.jpg', '.jpeg', '.jfif', '.png', '.bmp', '.gif', '.webp', '.tiff', '.tif', '.avif', '.heic', '.heif'
+    $格式 = $script:图片扩展名
     $输入图片 = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($路径 in $源路径) {
         $来源 = Get-Item -LiteralPath $路径 -Force
@@ -639,4 +639,4 @@ function Save-SauceNAO原图 {
     }
 }
 
-Export-ModuleMember -Function Save-SauceNAO原图
+Export-ModuleMember -Function Save-SauceNAO原图, Remove-小尺寸图片, Remove-重复文件

@@ -1,5 +1,270 @@
 Add-Type -AssemblyName PresentationCore
 
+$script:图片扩展名 = '.jpg', '.jpeg', '.jfif', '.png', '.bmp', '.gif', '.webp', '.tiff', '.tif', '.avif', '.heic', '.heif'
+
+function Test-支持回收站 {
+    param([IO.DirectoryInfo]$来源)
+
+    if ($来源.FullName.StartsWith('\\') -or [IO.DriveInfo]::new($来源.Root.FullName).DriveType -eq [IO.DriveType]::Network) { return $false }
+    if (!('SauceNao.文件回收' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace SauceNao {
+    public static class 文件回收 {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct 信息 {
+            public int 大小;
+            public long 字节;
+            public long 数量;
+        }
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHQueryRecycleBin(string 根目录, ref 信息 数据);
+        public static bool 可查询(string 根目录) {
+            var 数据 = new 信息 { 大小 = Marshal.SizeOf<信息>() };
+            return SHQueryRecycleBin(根目录, ref 数据) == 0;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct 操作参数 {
+            public IntPtr 窗口;
+            public uint 操作;
+            public string 来源;
+            public string 目标;
+            public ushort 标记;
+            public bool 已取消;
+            public IntPtr 映射;
+            public IntPtr 标题;
+        }
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHFileOperation(ref 操作参数 参数);
+        public static void 回收(string 路径) {
+            const ushort 允许撤销 = 0x40, 永久删除警告 = 0x4000, 不重复确认 = 0x10, 静默 = 4;
+            var 参数 = new 操作参数 {
+                操作 = 3, 来源 = 路径 + "\0\0",
+                标记 = 允许撤销 | 永久删除警告 | 不重复确认 | 静默
+            };
+            int 结果 = SHFileOperation(ref 参数);
+            if (参数.已取消) throw new OperationCanceledException("已取消删除。");
+            if (结果 != 0) throw new InvalidOperationException($"Windows 回收失败，错误码：{结果}。");
+        }
+    }
+}
+'@
+    }
+    [SauceNao.文件回收]::可查询($来源.Root.FullName)
+}
+
+function Test-文件内容相同 {
+    param([IO.Stream]$保留流, [IO.Stream]$候选流)
+
+    if ($保留流.Length -ne $候选流.Length) { return $false }
+    $长度 = [int][Math]::Min(65536L, $保留流.Length)
+    $保留块 = [byte[]]::new($长度)
+    $候选块 = [byte[]]::new($长度)
+    while ($保留流.Position -lt $保留流.Length) {
+        $读取量 = [int][Math]::Min([long]$长度, $保留流.Length - $保留流.Position)
+        $保留流.ReadExactly($保留块, 0, $读取量)
+        $候选流.ReadExactly($候选块, 0, $读取量)
+        if (![Linq.Enumerable]::SequenceEqual[byte]($保留块, $候选块)) { return $false }
+    }
+    return $true
+}
+
+function Remove-重复文件 {
+    <#
+    .SYNOPSIS
+    清理内容逐字节相同的文件，每组自动保留一份。
+
+    .DESCRIPTION
+    默认跨子目录比较所有类型的文件，包括空文件。每组保留首个扫描到的可读文件，不能指定保留哪一份。跳过链接和回收站内文件。无法确认支持回收站时，永久删除仍需单独确认。
+
+    .PARAMETER 目录
+    要检查的目录，省略时使用当前目录。
+
+    .PARAMETER 不递归
+    只检查指定目录的直接子文件。
+
+    .EXAMPLE
+    Remove-重复文件 'D:\待整理' -WhatIf
+
+    预览重复文件及自动保留的路径。
+
+    .EXAMPLE
+    Remove-重复文件 'D:\待整理' -不递归 -Confirm:$false
+
+    仅清理本层重复文件，跳过常规回收确认。
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Position = 0)][ValidateNotNullOrEmpty()][string]$目录 = '.',
+        [switch]$不递归
+    )
+
+    $来源 = Get-Item -LiteralPath $目录 -Force -ErrorAction Stop
+    if ($来源 -isnot [IO.DirectoryInfo] -or ($来源.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw '请选择文件夹，不能指定文件或目录链接。'
+    }
+    $可回收 = Test-支持回收站 $来源
+    $操作 = if ($可回收) { '移入回收站' } else { '永久删除' }
+    $已确认永久删除 = $false
+    $大小分组 = Get-ChildItem -LiteralPath $来源.FullName -File -Recurse:(!$不递归) -Force -Attributes !ReparsePoint |
+        Where-Object { $_.FullName -notmatch '\\\$Recycle\.Bin\\' } |
+        Group-Object -Property Length | Where-Object Count -gt 1
+
+    foreach ($分组 in $大小分组) {
+        $保留表 = @{}
+        foreach ($文件 in $分组.Group) {
+            try {
+                $摘要 = (Get-FileHash -LiteralPath $文件.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+                if (!$保留表.ContainsKey($摘要)) {
+                    $保留表[$摘要] = $文件
+                    continue
+                }
+                $保留 = $保留表[$摘要]
+                $描述 = "$($文件.FullName) | 保留=$($保留.FullName)"
+                if (!$可回收 -and !$WhatIfPreference) {
+                    if (!$已确认永久删除) {
+                        $警告 = "无法确认此路径支持回收站。将永久删除 $($来源.FullName) 中的重复文件（递归：$(!$不递归)），每组保留一份，无法从回收站还原。"
+                        Write-Warning $警告
+                        $全部确认 = $全部拒绝 = $false
+                        if (!$PSCmdlet.ShouldContinue($警告, '确认永久删除', $true, [ref]$全部确认, [ref]$全部拒绝)) { return }
+                        $已确认永久删除 = $true
+                    }
+                }
+                elseif (!$PSCmdlet.ShouldProcess($描述, $操作)) { continue }
+
+                $保留流 = [IO.File]::OpenRead($保留.FullName)
+                try {
+                    $候选流 = [IO.File]::OpenRead($文件.FullName)
+                    try {
+                        foreach ($条目 in $保留, $文件) {
+                            $修改时间 = $条目.LastWriteTimeUtc
+                            $条目.Refresh()
+                            if (!$条目.Exists -or $条目.LastWriteTimeUtc -ne $修改时间 -or ($条目.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                                throw '文件已发生变化，未执行清理。'
+                            }
+                        }
+                        if (!(Test-文件内容相同 $保留流 $候选流)) { throw '文件内容不同，未执行清理。' }
+                    }
+                    finally { $候选流.Dispose() }
+                    if ($可回收) {
+                        [SauceNao.文件回收]::回收($文件.FullName)
+                        "已提交回收 | $描述"
+                    }
+                    else {
+                        [IO.File]::Delete($文件.FullName)
+                        "已永久删除 | $描述"
+                    }
+                }
+                finally { $保留流.Dispose() }
+            }
+            catch { "跳过 | $($文件.FullName) | 说明=$($_.Exception.GetBaseException().Message -replace '[\r\n]+', ' ')" }
+        }
+    }
+}
+
+function Remove-小尺寸图片 {
+    <#
+    .SYNOPSIS
+    清理宽度或高度低于指定下限的图片，优先移入 Windows 回收站。
+
+    .DESCRIPTION
+    默认递归，按首帧实际尺寸判断。图片扩展名的 HTML 页面不受尺寸限制，单独询问，可对伪图片全部确认或全部拒绝。-Confirm:$false 不跳过此确认。网络路径或无法查询回收站的路径会单独警告，确认后才永久删除。跳过重解析点及其他无法解码的文件，不使用搜图设置。
+
+    .PARAMETER 目录
+    要检查的目录，按字面路径读取。省略时使用当前目录。支持磁盘根目录、移动磁盘和网络共享。
+
+    .PARAMETER 最小宽度
+    宽度严格小于此像素数时回收。0 表示不限，宽高至少一项须大于 0。
+
+    .PARAMETER 最小高度
+    高度严格小于此像素数时回收。0 表示不限，宽高至少一项须大于 0。
+
+    .PARAMETER 不递归
+    只检查当前目录。
+
+    .EXAMPLE
+    Remove-小尺寸图片 -最小宽度 1920 -最小高度 1080 -WhatIf
+
+    预览宽度不足 1920 或高度不足 1080 像素的图片，不移动文件。
+
+    .EXAMPLE
+    Remove-小尺寸图片 -最小宽度 1920 -最小高度 1080 -Confirm:$false
+
+    核对预览后，用 -Confirm:$false 跳过常规回收确认。永久删除仍需单独确认。
+
+    .EXAMPLE
+    Remove-小尺寸图片 'D:\待整理' -最小高度 720 -不递归
+
+    只回收当前目录中高度不足 720 像素的图片。
+
+    .OUTPUTS
+    System.String
+    每张已回收、永久删除或处理失败的图片输出一行。
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Position = 0)][ValidateNotNullOrEmpty()][string]$目录 = '.',
+        [ValidateRange(0, 2147483647)][int]$最小宽度 = 0,
+        [ValidateRange(0, 2147483647)][int]$最小高度 = 0,
+        [switch]$不递归
+    )
+
+    if (!$最小宽度 -and !$最小高度) { throw '请指定大于 0 的最小宽度或最小高度。' }
+    $来源 = Get-Item -LiteralPath $目录 -Force -ErrorAction Stop
+    if ($来源 -isnot [IO.DirectoryInfo] -or ($来源.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw '请选择文件夹，不能指定文件或目录链接。'
+    }
+    $可回收 = Test-支持回收站 $来源
+    $操作 = if ($可回收) { '移入回收站' } else { '永久删除' }
+    if (!$可回收 -and !$WhatIfPreference) {
+        $警告 = "无法确认此路径支持回收站。将永久删除 $($来源.FullName) 中符合条件的图片（最小宽度 $最小宽度，最小高度 $最小高度，递归：$(!$不递归)），无法从回收站还原。"
+        Write-Warning $警告
+        $全部确认 = $全部拒绝 = $false
+        if (!$PSCmdlet.ShouldContinue($警告, '确认永久删除', $true, [ref]$全部确认, [ref]$全部拒绝)) { return }
+    }
+
+    $确认所有伪图片 = $拒绝所有伪图片 = $false
+    Get-ChildItem -LiteralPath $来源.FullName -File -Recurse:(!$不递归) -Force -Attributes !ReparsePoint |
+        Where-Object { $_.Extension -in $script:图片扩展名 -and $_.FullName -notmatch '\\\$Recycle\.Bin\\' } | ForEach-Object {
+            $文件 = $_
+            try {
+                $修改时间 = $文件.LastWriteTimeUtc
+                $原大小 = $文件.Length
+                $伪图片 = $false
+                try {
+                    $信息 = Get-图片信息 $文件.FullName -ErrorAction Stop
+                    if ($信息.宽度 -ge $最小宽度 -and $信息.高度 -ge $最小高度) { return }
+                    $描述 = "$($文件.FullName) | $($信息.宽度)x$($信息.高度)"
+                }
+                catch [IO.InvalidDataException] {
+                    if (!$_.Exception.Data['伪图片']) { throw }
+                    $伪图片 = $true
+                    $描述 = "$($文件.FullName) | $($_.Exception.Message -replace '[\r\n]+', ' ')"
+                }
+
+                if ($伪图片 -and !$WhatIfPreference) {
+                    if (!$PSCmdlet.ShouldContinue("$描述`n是否将此文件$操作？", '确认清理伪图片', $true, [ref]$确认所有伪图片, [ref]$拒绝所有伪图片)) { return }
+                }
+                elseif (($可回收 -or $WhatIfPreference) -and !$PSCmdlet.ShouldProcess($描述, $操作)) { return }
+
+                $文件.Refresh()
+                if (!$文件.Exists -or $文件.LastWriteTimeUtc -ne $修改时间 -or $文件.Length -ne $原大小 -or ($文件.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw '文件已发生变化，未执行清理。'
+                }
+                if ($可回收) {
+                    [SauceNao.文件回收]::回收($文件.FullName)
+                    "已提交回收 | $描述"
+                }
+                else {
+                    [IO.File]::Delete($文件.FullName)
+                    "已永久删除 | $描述"
+                }
+            }
+            catch { "跳过 | $($文件.FullName) | 说明=$($_.Exception.GetBaseException().Message -replace '[\r\n]+', ' ')" }
+        }
+}
+
 function Get-文件来源地址 {
     param([string]$路径)
 
@@ -29,7 +294,9 @@ function Get-图片信息 {
                 if (!$标题) { $标题 = 'HTML 错误页面' }
                 $定位 = if ($请求地址) { "请求 URL=$(Get-诊断地址 $请求地址)" }
                 else { "来源 URL=$((Get-文件来源地址 $路径) ?? '文件未记录')" }
-                throw "文件内容是 HTML 页面（$标题），不是图片，请重新获取原图。 $定位"
+                $异常 = [IO.InvalidDataException]::new("文件内容是 HTML 页面（$标题），不是图片，请重新获取原图。 $定位")
+                $异常.Data['伪图片'] = $true
+                throw $异常
             }
             $文件流.Position = 0
         }
