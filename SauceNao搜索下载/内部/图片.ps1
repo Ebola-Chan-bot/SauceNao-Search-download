@@ -166,7 +166,7 @@ function Remove-重复文件 {
 function Remove-小尺寸图片 {
     <#
     .SYNOPSIS
-    清理宽度或高度低于指定下限的图片，优先移入 Windows 回收站。
+    按 EXIF 方向校正后的显示尺寸清理宽度或高度低于指定下限的图片，优先移入 Windows 回收站。
 
     .DESCRIPTION
     默认递归，按首帧实际尺寸判断。图片扩展名的 HTML 页面不受尺寸限制，单独询问，可对伪图片全部确认或全部拒绝。-Confirm:$false 不跳过此确认。网络路径或无法查询回收站的路径会单独警告，确认后才永久删除。跳过重解析点及其他无法解码的文件，不使用搜图设置。
@@ -217,7 +217,7 @@ function Remove-小尺寸图片 {
 function Remove-指定方向图片 {
     <#
     .SYNOPSIS
-    按首帧宽高清理横图、竖图或方图，优先移入 Windows 回收站。
+    按首帧经 EXIF 方向校正的显示宽高清理横图、竖图或方图，优先移入 Windows 回收站。
 
     .DESCRIPTION
     默认递归，只清理选中的方向。跳过链接、伪图片和无法解码的文件。无法确认支持回收站时，永久删除仍需单独确认。
@@ -252,6 +252,7 @@ function Remove-指定方向图片 {
 }
 
 function Invoke-图片清理 {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param(
         [System.Management.Automation.PSCmdlet]$调用命令,
         [string]$目录, [switch]$不递归,
@@ -332,6 +333,19 @@ function Get-文件来源地址 {
     $来源.HostUrl ?? $来源.ReferrerUrl
 }
 
+function Get-首帧方向 {
+    param([Windows.Media.Imaging.BitmapFrame]$首帧)
+
+    try { $元数据 = $首帧.Metadata } catch [NotSupportedException] { return 1 }
+    if ($元数据) {
+        foreach ($查询 in '/app1/ifd/{ushort=274}', '/ifd/{ushort=274}', '/eXIf/ifd/{ushort=274}', '/EXIF/ifd/{ushort=274}') {
+            try { $方向 = $元数据.GetQuery($查询) } catch { continue }
+            if ($方向 -in 1..8) { return [int]$方向 }
+        }
+    }
+    return 1
+}
+
 function Get-图片信息 {
     param([string]$路径, [switch]$生成样本, [uri]$请求地址)
 
@@ -363,12 +377,25 @@ function Get-图片信息 {
         if ($扩展名 -notin '.jpg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp', '.avif', '.heic', '.heif') {
             throw "不支持的图片格式：$扩展名"
         }
+        $方向 = Get-首帧方向 $首帧
         $宽度 = $首帧.PixelWidth
         $高度 = $首帧.PixelHeight
+        if ($方向 -ge 5) { $宽度, $高度 = $高度, $宽度 }
         $样本 = $null
         if ($生成样本) {
             $比例 = [Math]::Min(1.0, 1024.0 / [Math]::Max($宽度, $高度))
-            $变换 = [Windows.Media.ScaleTransform]::new($比例, $比例)
+            $矩阵 = switch ($方向) {
+                2 { [Windows.Media.Matrix]::new(-1, 0, 0, 1, 0, 0) }
+                3 { [Windows.Media.Matrix]::new(-1, 0, 0, -1, 0, 0) }
+                4 { [Windows.Media.Matrix]::new(1, 0, 0, -1, 0, 0) }
+                5 { [Windows.Media.Matrix]::new(0, 1, 1, 0, 0, 0) }
+                6 { [Windows.Media.Matrix]::new(0, 1, -1, 0, 0, 0) }
+                7 { [Windows.Media.Matrix]::new(0, -1, -1, 0, 0, 0) }
+                8 { [Windows.Media.Matrix]::new(0, -1, 1, 0, 0, 0) }
+                default { [Windows.Media.Matrix]::Identity }
+            }
+            $矩阵.Scale($比例, $比例)
+            $变换 = [Windows.Media.MatrixTransform]::new($矩阵)
             $缩略图 = [Windows.Media.Imaging.TransformedBitmap]::new($首帧, $变换)
             $编码器 = [Windows.Media.Imaging.JpegBitmapEncoder]::new()
             $编码器.QualityLevel = 90
@@ -381,12 +408,14 @@ function Get-图片信息 {
             finally { $缓冲.Dispose() }
         }
         else {
-            $首帧.CopyPixels([Windows.Int32Rect]::new(0, $高度 - 1, $宽度, 1), [byte[]]::new($宽度 * 16), $宽度 * 16, 0)
+            $行跨度 = $首帧.PixelWidth * 16
+            $首帧.CopyPixels([Windows.Int32Rect]::new(0, $首帧.PixelHeight - 1, $首帧.PixelWidth, 1), [byte[]]::new($行跨度), $行跨度, 0)
         }
         [pscustomobject]@{
             宽度 = $宽度
             高度 = $高度
             像素数 = [long]$宽度 * $高度
+            EXIF方向 = $方向
             文件大小 = $文件流.Length
             扩展名 = $扩展名
             样本 = $样本

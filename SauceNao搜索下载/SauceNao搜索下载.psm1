@@ -196,9 +196,13 @@ function Invoke-单图找回 {
         $缓存路径 = [IO.Path]::Combine($批次.缓存目录, "$摘要.json")
         $缓存 = $null
         if (!$批次.刷新搜索 -or $批次.已刷新.Contains($摘要)) { $缓存 = Get-搜索缓存 $缓存路径 }
+        $本地信息 = Get-图片信息 $图片.FullName -生成样本:(!$缓存)
+        if ($缓存 -and ($缓存.样本方向 ?? 1) -ne $本地信息.EXIF方向) {
+            $缓存 = $null
+            $本地信息 = Get-图片信息 $图片.FullName -生成样本
+        }
         if ($缓存) { $null = Remove-非白名单图站缓存 $缓存 $缓存路径 }
         $结果.使用缓存 = $null -ne $缓存
-        $本地信息 = Get-图片信息 $图片.FullName -生成样本:(!$缓存)
         $结果.本地宽度 = $本地信息.宽度
         $结果.本地高度 = $本地信息.高度
 
@@ -247,7 +251,7 @@ function Invoke-单图找回 {
                     return $结果
                 }
             }
-            $缓存 = [pscustomobject]@{ results = $响应.results; 归档 = @() }
+            $缓存 = [pscustomobject]@{ results = $响应.results; 归档 = @(); 样本方向 = $本地信息.EXIF方向 }
             $缓存 | Add-Member -NotePropertyName 图站记录 -NotePropertyValue @() -Force
             Save-搜索缓存 $缓存路径 $缓存
             if ($批次.刷新搜索) { $null = $批次.已刷新.Add($摘要) }
@@ -279,9 +283,13 @@ function Invoke-单条匹配 {
 
     try {
         $策略 = "$($批次.最小相似度)|$($批次.最小宽度)|$($批次.最小高度)|$($结果.结果序号)|$相对路径"
+        $旧策略 = $策略
+        if ($批次.最小宽度 -ne $批次.最小高度) { $策略 = "EXIF|$策略" }
         $有未完成多页作品 = $false
         foreach ($候选 in $候选列表) {
             $候选缓存 = Get-图站候选缓存 $缓存 $候选 $策略
+            if (!$候选缓存 -and $策略 -ne $旧策略 -and $候选.图站 -eq 'Pixiv' -and
+                (Get-图站候选缓存 $缓存 $候选 $旧策略).页数 -gt 1) { $有未完成多页作品 = $true; break }
             if ($候选.图站 -eq 'Pixiv' -and $候选缓存.页数 -gt 1 -and
                 @($候选缓存.已完成页).Count -lt $候选缓存.页数) { $有未完成多页作品 = $true; break }
         }
@@ -512,6 +520,8 @@ function Save-SauceNAO原图 {
     实际搜索会将最长边不超过 1024 像素的首帧 JPEG 样本上传给 SauceNAO，上传名为 image.jpg。Pixiv 报错中的作品 URL 为 https://www.pixiv.net/artworks/<作品ID>；模块读取页面列表使用 https://www.pixiv.net/ajax/illust/<作品ID>/pages。仅处理允许上传和下载的图片。
 
     总像素数指实际宽度乘以实际高度；文件字节数只用于总像素数相同的情况。更大不代表画质更清晰，也不保证是全部图站中最大的版本。每次搜索请求 16 条结果，单张下载上限为 128 MiB，不绕过登录、付费或人机验证。
+
+    搜索样本按可读取的 EXIF 方向旋转或镜像，原图筛选使用显示宽高。旧缓存的样本方向与当前不一致时自动重新搜索。
 
     缓存位于目标目录的 .SauceNAO\搜索缓存。普通重跑会复用包括未命中在内的成功搜索响应；需要更新索引结果时使用 -刷新搜索。SauceNAO 密钥或额度受限时停止批次，恢复后可重新执行。
 

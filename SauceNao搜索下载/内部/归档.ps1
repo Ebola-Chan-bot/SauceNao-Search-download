@@ -43,7 +43,11 @@ function Get-已有原图 {
         if ([IO.File]::Exists($路径) -and (Get-FileHash -LiteralPath $路径).Hash -eq $记录.摘要) {
             try { $实测 = Get-图片信息 $路径 }
             catch { Write-Verbose "无法读取已有原图：$($_.Exception.Message)"; continue }
-            if (Test-下载条件 $实测 $本地信息 $最小宽度 $最小高度) { $记录 }
+            if (Test-下载条件 $实测 $本地信息 $最小宽度 $最小高度) {
+                $记录.宽度 = $实测.宽度
+                $记录.高度 = $实测.高度
+                $记录
+            }
         }
     }
 }
@@ -69,9 +73,10 @@ function Save-候选原图 {
             if (!$原图.原图地址) {
                 $失败说明.Add("第 $($页码 + 1) 页没有可下载地址。")
             }
-            elseif (($原图.宽度 -gt 0 -and $原图.宽度 -lt $最小宽度) -or
-                ($原图.高度 -gt 0 -and $原图.高度 -lt $最小高度) -or
-                ($原图.宽度 -gt 0 -and $原图.高度 -gt 0 -and [long]$原图.宽度 * $原图.高度 -lt $本地信息.像素数)) {
+            elseif ($原图.宽度 -gt 0 -and $原图.高度 -gt 0 -and (
+                [long]$原图.宽度 * $原图.高度 -lt $本地信息.像素数 -or
+                (($原图.宽度 -lt $最小宽度 -or $原图.高度 -lt $最小高度) -and
+                 ($原图.高度 -lt $最小宽度 -or $原图.宽度 -lt $最小高度)))) {
                 Write-Verbose "图站标注尺寸未达到下载条件：$($原图.宽度)×$($原图.高度)。"
                 $标记完成 = $true
             }
