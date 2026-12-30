@@ -639,4 +639,4 @@ function Save-SauceNAO原图 {
     }
 }
 
-Export-ModuleMember -Function Save-SauceNAO原图, Remove-小尺寸图片, Remove-重复文件
+Export-ModuleMember -Function Save-SauceNAO原图, Remove-小尺寸图片, Remove-重复文件, Remove-指定方向图片

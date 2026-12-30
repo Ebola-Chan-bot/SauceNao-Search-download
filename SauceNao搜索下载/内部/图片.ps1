@@ -211,6 +211,53 @@ function Remove-小尺寸图片 {
     )
 
     if (!$最小宽度 -and !$最小高度) { throw '请指定大于 0 的最小宽度或最小高度。' }
+    Invoke-图片清理 -调用命令 $PSCmdlet -目录 $目录 -最小宽度 $最小宽度 -最小高度 $最小高度 -不递归:$不递归
+}
+
+function Remove-指定方向图片 {
+    <#
+    .SYNOPSIS
+    按首帧宽高清理横图、竖图或方图，优先移入 Windows 回收站。
+
+    .DESCRIPTION
+    默认递归，只清理选中的方向。跳过链接、伪图片和无法解码的文件。无法确认支持回收站时，永久删除仍需单独确认。
+
+    .PARAMETER 目录
+    要检查的目录，省略时使用当前目录。
+
+    .PARAMETER 方向
+    要删除的方向，可多选。横图宽大于高，竖图宽小于高，方图宽高相等。
+
+    .PARAMETER 不递归
+    只检查指定目录这一层。
+
+    .EXAMPLE
+    Remove-指定方向图片 'D:\待整理' -方向 横图 -WhatIf
+
+    预览待清理的横图。
+
+    .EXAMPLE
+    Remove-指定方向图片 -方向 竖图,方图 -不递归 -Confirm:$false
+
+    自动确认回收当前目录中的竖图和方图。
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Position = 0)][ValidateNotNullOrEmpty()][string]$目录 = '.',
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][ValidateSet('横图', '竖图', '方图')][string[]]$方向,
+        [switch]$不递归
+    )
+
+    Invoke-图片清理 -调用命令 $PSCmdlet -目录 $目录 -方向 $方向 -不递归:$不递归
+}
+
+function Invoke-图片清理 {
+    param(
+        [System.Management.Automation.PSCmdlet]$调用命令,
+        [string]$目录, [switch]$不递归,
+        [int]$最小宽度, [int]$最小高度, [string[]]$方向
+    )
+
     $来源 = Get-Item -LiteralPath $目录 -Force -ErrorAction Stop
     if ($来源 -isnot [IO.DirectoryInfo] -or ($来源.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw '请选择文件夹，不能指定文件或目录链接。'
@@ -218,10 +265,11 @@ function Remove-小尺寸图片 {
     $可回收 = Test-支持回收站 $来源
     $操作 = if ($可回收) { '移入回收站' } else { '永久删除' }
     if (!$可回收 -and !$WhatIfPreference) {
-        $警告 = "无法确认此路径支持回收站。将永久删除 $($来源.FullName) 中符合条件的图片（最小宽度 $最小宽度，最小高度 $最小高度，递归：$(!$不递归)），无法从回收站还原。"
+        $条件 = if ($方向) { "方向：$($方向 -join '、')" } else { "最小宽度 $最小宽度，最小高度 $最小高度" }
+        $警告 = "无法确认此路径支持回收站。将永久删除 $($来源.FullName) 中符合条件的图片（$条件，递归：$(!$不递归)），无法从回收站还原。"
         Write-Warning $警告
         $全部确认 = $全部拒绝 = $false
-        if (!$PSCmdlet.ShouldContinue($警告, '确认永久删除', $true, [ref]$全部确认, [ref]$全部拒绝)) { return }
+        if (!$调用命令.ShouldContinue($警告, '确认永久删除', $true, [ref]$全部确认, [ref]$全部拒绝)) { return }
     }
 
     $确认所有伪图片 = $拒绝所有伪图片 = $false
@@ -234,19 +282,24 @@ function Remove-小尺寸图片 {
                 $伪图片 = $false
                 try {
                     $信息 = Get-图片信息 $文件.FullName -ErrorAction Stop
-                    if ($信息.宽度 -ge $最小宽度 -and $信息.高度 -ge $最小高度) { return }
+                    if ($方向) {
+                        $图片方向 = if ($信息.宽度 -gt $信息.高度) { '横图' } elseif ($信息.宽度 -lt $信息.高度) { '竖图' } else { '方图' }
+                        if ($图片方向 -notin $方向) { return }
+                    }
+                    elseif ($信息.宽度 -ge $最小宽度 -and $信息.高度 -ge $最小高度) { return }
                     $描述 = "$($文件.FullName) | $($信息.宽度)x$($信息.高度)"
+                    if ($方向) { $描述 += " | $图片方向" }
                 }
                 catch [IO.InvalidDataException] {
-                    if (!$_.Exception.Data['伪图片']) { throw }
+                    if ($方向 -or !$_.Exception.Data['伪图片']) { throw }
                     $伪图片 = $true
                     $描述 = "$($文件.FullName) | $($_.Exception.Message -replace '[\r\n]+', ' ')"
                 }
 
                 if ($伪图片 -and !$WhatIfPreference) {
-                    if (!$PSCmdlet.ShouldContinue("$描述`n是否将此文件$操作？", '确认清理伪图片', $true, [ref]$确认所有伪图片, [ref]$拒绝所有伪图片)) { return }
+                    if (!$调用命令.ShouldContinue("$描述`n是否将此文件$操作？", '确认清理伪图片', $true, [ref]$确认所有伪图片, [ref]$拒绝所有伪图片)) { return }
                 }
-                elseif (($可回收 -or $WhatIfPreference) -and !$PSCmdlet.ShouldProcess($描述, $操作)) { return }
+                elseif (($可回收 -or $WhatIfPreference) -and !$调用命令.ShouldProcess($描述, $操作)) { return }
 
                 $文件.Refresh()
                 if (!$文件.Exists -or $文件.LastWriteTimeUtc -ne $修改时间 -or $文件.Length -ne $原大小 -or ($文件.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
