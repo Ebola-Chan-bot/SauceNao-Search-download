@@ -1,4 +1,4 @@
-Add-Type -AssemblyName PresentationCore
+﻿Add-Type -AssemblyName PresentationCore
 
 $script:图片扩展名 = '.jpg', '.jpeg', '.jfif', '.png', '.bmp', '.gif', '.webp', '.tiff', '.tif', '.avif', '.heic', '.heif'
 
@@ -45,7 +45,7 @@ namespace SauceNao {
             };
             int 结果 = SHFileOperation(ref 参数);
             if (参数.已取消) throw new OperationCanceledException("已取消删除。");
-            if (结果 != 0) throw new InvalidOperationException($"Windows 回收失败，错误码：{结果}。");
+            if (结果 != 0) throw new InvalidOperationException("Windows 回收失败，错误码：" + 结果 + "。");
         }
     }
 }
@@ -59,14 +59,17 @@ function Test-文件内容相同 {
 
     if ($保留流.Length -ne $候选流.Length) { return $false }
     $长度 = [int][Math]::Min(65536L, $保留流.Length)
-    $保留块 = [byte[]]::new($长度)
-    $候选块 = [byte[]]::new($长度)
-    while ($保留流.Position -lt $保留流.Length) {
-        $读取量 = [int][Math]::Min([long]$长度, $保留流.Length - $保留流.Position)
-        $保留流.ReadExactly($保留块, 0, $读取量)
-        $候选流.ReadExactly($候选块, 0, $读取量)
-        if (![Linq.Enumerable]::SequenceEqual[byte]($保留块, $候选块)) { return $false }
+    $保留读取器 = [IO.BinaryReader]::new($保留流, [Text.Encoding]::UTF8, $true)
+    $候选读取器 = [IO.BinaryReader]::new($候选流, [Text.Encoding]::UTF8, $true)
+    try {
+        while ($保留流.Position -lt $保留流.Length) {
+            $读取量 = [int][Math]::Min([long]$长度, $保留流.Length - $保留流.Position)
+            $保留块 = $保留读取器.ReadBytes($读取量)
+            $候选块 = $候选读取器.ReadBytes($读取量)
+            if ($保留块.Length -ne $读取量 -or ![Linq.Enumerable]::SequenceEqual($保留块, $候选块)) { return $false }
+        }
     }
+    finally { $保留读取器.Dispose(); $候选读取器.Dispose() }
     return $true
 }
 
@@ -175,10 +178,10 @@ function Remove-小尺寸图片 {
     要检查的目录，按字面路径读取。省略时使用当前目录。支持磁盘根目录、移动磁盘和网络共享。
 
     .PARAMETER 最小宽度
-    宽度严格小于此像素数时回收。0 表示不限，宽高至少一项须大于 0。
+    宽度严格小于此像素数时回收。省略时沿用上次清理的宽度，首次默认 0。显式传 0 取消宽度限制。宽高至少一项须大于 0。
 
     .PARAMETER 最小高度
-    高度严格小于此像素数时回收。0 表示不限，宽高至少一项须大于 0。
+    高度严格小于此像素数时回收。省略时沿用上次清理的高度，首次默认 0。显式传 0 取消高度限制。宽高至少一项须大于 0。
 
     .PARAMETER 不递归
     只检查当前目录。
@@ -194,9 +197,14 @@ function Remove-小尺寸图片 {
     核对预览后，用 -Confirm:$false 跳过常规回收确认。永久删除仍需单独确认。
 
     .EXAMPLE
-    Remove-小尺寸图片 'D:\待整理' -最小高度 720 -不递归
+    Remove-小尺寸图片 'D:\待整理' -最小宽度 0 -最小高度 720 -不递归
 
     只回收当前目录中高度不足 720 像素的图片。
+
+    .EXAMPLE
+    Remove-小尺寸图片 'D:\待整理' -WhatIf
+
+    使用已记忆的清理宽高预览。-WhatIf 不更新记忆。
 
     .OUTPUTS
     System.String
@@ -210,8 +218,11 @@ function Remove-小尺寸图片 {
         [switch]$不递归
     )
 
+    $参数记忆 = Get-用户设置
+    if (!$PSBoundParameters.ContainsKey('最小宽度')) { $最小宽度 = [int]$参数记忆.值.清理最小宽度 }
+    if (!$PSBoundParameters.ContainsKey('最小高度')) { $最小高度 = [int]$参数记忆.值.清理最小高度 }
     if (!$最小宽度 -and !$最小高度) { throw '请指定大于 0 的最小宽度或最小高度。' }
-    Invoke-图片清理 -调用命令 $PSCmdlet -目录 $目录 -最小宽度 $最小宽度 -最小高度 $最小高度 -不递归:$不递归
+    Invoke-图片清理 -调用命令 $PSCmdlet -目录 $目录 -最小宽度 $最小宽度 -最小高度 $最小高度 -不递归:$不递归 -参数记忆 $参数记忆
 }
 
 function Remove-指定方向图片 {
@@ -256,7 +267,7 @@ function Invoke-图片清理 {
     param(
         [System.Management.Automation.PSCmdlet]$调用命令,
         [string]$目录, [switch]$不递归,
-        [int]$最小宽度, [int]$最小高度, [string[]]$方向
+        [int]$最小宽度, [int]$最小高度, [string[]]$方向, $参数记忆
     )
 
     $来源 = Get-Item -LiteralPath $目录 -Force -ErrorAction Stop
@@ -271,6 +282,13 @@ function Invoke-图片清理 {
         Write-Warning $警告
         $全部确认 = $全部拒绝 = $false
         if (!$调用命令.ShouldContinue($警告, '确认永久删除', $true, [ref]$全部确认, [ref]$全部拒绝)) { return }
+    }
+
+    if ($参数记忆 -and !$WhatIfPreference -and
+        ($参数记忆.值.清理最小宽度 -ne $最小宽度 -or $参数记忆.值.清理最小高度 -ne $最小高度)) {
+        $参数记忆.值 | Add-Member -NotePropertyName 清理最小宽度 -NotePropertyValue $最小宽度 -Force
+        $参数记忆.值 | Add-Member -NotePropertyName 清理最小高度 -NotePropertyValue $最小高度 -Force
+        Save-用户设置 $参数记忆.路径 $参数记忆.值
     }
 
     $确认所有伪图片 = $拒绝所有伪图片 = $false
@@ -330,7 +348,7 @@ function Get-文件来源地址 {
             $来源[$Matches[1]] = Get-诊断地址 $地址
         }
     }
-    $来源.HostUrl ?? $来源.ReferrerUrl
+    if ($来源.HostUrl) { $来源.HostUrl } else { $来源.ReferrerUrl }
 }
 
 function Get-首帧方向 {
@@ -360,7 +378,11 @@ function Get-图片信息 {
                 $标题 = [regex]::Match($探测文本, '(?is)<title>\s*(?<title>.*?)\s*</title>').Groups['title'].Value.Trim()
                 if (!$标题) { $标题 = 'HTML 错误页面' }
                 $定位 = if ($请求地址) { "请求 URL=$(Get-诊断地址 $请求地址)" }
-                else { "来源 URL=$((Get-文件来源地址 $路径) ?? '文件未记录')" }
+                else {
+                    $来源地址 = Get-文件来源地址 $路径
+                    if (!$来源地址) { $来源地址 = '文件未记录' }
+                    "来源 URL=$来源地址"
+                }
                 $异常 = [IO.InvalidDataException]::new("文件内容是 HTML 页面（$标题），不是图片，请重新获取原图。 $定位")
                 $异常.Data['伪图片'] = $true
                 throw $异常

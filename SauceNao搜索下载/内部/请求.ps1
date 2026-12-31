@@ -1,11 +1,14 @@
-using namespace System.Net.Http
+﻿using namespace System.Net.Http
 
 $script:搜索重试状态码 = 429, 500, 502, 521
 
 function New-图像客户端 {
     $处理器 = [HttpClientHandler]::new()
     $处理器.AllowAutoRedirect = $false
-    $处理器.AutomaticDecompression = [Net.DecompressionMethods]::All
+    if ($PSEdition -eq 'Desktop') {
+        $处理器.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
+    }
+    else { $处理器.AutomaticDecompression = [Net.DecompressionMethods]::All }
     $客户端 = [HttpClient]::new($处理器)
     $客户端.Timeout = [Threading.Timeout]::InfiniteTimeSpan
     $客户端.MaxResponseContentBufferSize = 8MB
@@ -33,7 +36,7 @@ function Get-错误正文 {
 
     if ($响应.Content.Headers.ContentType.MediaType -match '^(image/|video/|application/octet-stream)') { return }
     if ($响应.Content.Headers.ContentLength -gt 8MB) { return }
-    $流 = $响应.Content.ReadAsStreamAsync($取消.Token).GetAwaiter().GetResult()
+    $流 = $响应.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
     $缓冲 = [IO.MemoryStream]::new()
     try {
         $字节 = [byte[]]::new(16384)
@@ -153,8 +156,8 @@ function Invoke-图像请求 {
                 if ($正文摘要.Length -gt 1200) { $正文摘要 = $正文摘要.Substring(0, 1200) + '…' }
                 $说明 += "; Content-Type=$contentType; Server=$server; CF-Ray=$cfRay; Retry-After=$retryAfter; Body=$正文摘要"
             }
+            $每日限额 = $false
             if ($表单 -and $状态码 -in 401, 402, 403, 429) {
-                $每日限额 = $false
                 if ($状态码 -eq 429 -and $地址.Host -eq 'saucenao.com') {
                     try {
                         $数据 = ConvertFrom-Json -InputObject $正文 -ErrorAction Stop
@@ -166,14 +169,17 @@ function Invoke-图像请求 {
                     catch { Write-Verbose '无法解析 SauceNAO 429 响应正文。' }
                 }
                 if (!$需要验证) { $说明 += ' 请检查 SauceNAO 密钥或额度。' }
-                $异常 = [Net.Http.HttpRequestException]::new($说明, $null, $响应.StatusCode)
-                $异常.Data['SauceNAO每日限额'] = $每日限额
-                throw $异常
             }
-            throw [Net.Http.HttpRequestException]::new($说明, $null, $响应.StatusCode)
+            $异常 = if ($PSEdition -eq 'Desktop') {
+                [HttpRequestException]::new($说明)
+            }
+            else { [HttpRequestException]::new($说明, $null, $响应.StatusCode) }
+            $异常.Data['HTTP状态码'] = $状态码
+            $异常.Data['SauceNAO每日限额'] = $每日限额
+            throw $异常
         }
         if (!$保存路径) {
-            $正文 = $响应.Content.ReadAsStringAsync($取消.Token).GetAwaiter().GetResult()
+            $正文 = $响应.Content.ReadAsStringAsync().GetAwaiter().GetResult()
             if ($媒体类型 -eq 'text/html' -and $响应.Headers.Server -match 'cloudflare' -and
                 $正文 -match '<title>\s*Just a moment\.{3}\s*</title>') {
                 throw "Cloudflare 要求浏览器验证。 URL=$(Get-诊断地址 $地址)"
@@ -190,7 +196,7 @@ function Invoke-图像请求 {
             throw "原图地址返回的不是图片内容（Content-Type: $媒体类型）。 URL=$(Get-诊断地址 $地址)"
         }
         if ($长度 -gt 128MB) { throw '原图超过 128 MiB。' }
-        $输入流 = $响应.Content.ReadAsStreamAsync($取消.Token).GetAwaiter().GetResult()
+        $输入流 = $响应.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
         $输出流 = [IO.File]::Open($保存路径, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
         try {
             $缓冲 = [byte[]]::new(65536)
@@ -245,6 +251,11 @@ function Assert-SauceNAO响应 {
                 $null -ne $每日剩余 -and $每日剩余 -lt 0 -or
                 $消息 -match '(?i)(short.?limit|30\s*second|daily|24\s*hour|long.?limit|quota.*(?:exhaust|limit)|(?:exhaust|limit).*quota)'
             if ($额度耗尽) { throw [SauceNAO额度耗尽异常]::new($说明) }
+            if ([int]$响应.header.status -eq 3 -and $响应.results -is [array] -and
+                [string]::IsNullOrWhiteSpace($消息)) {
+                Write-Verbose "SauceNAO 返回 API 状态 3，继续筛选 $($响应.results.Count) 条结果。"
+                return
+            }
             throw [InvalidOperationException]::new($说明)
         }
         if ($响应.results -isnot [array]) { throw 'SauceNAO 响应缺少结果列表。' }

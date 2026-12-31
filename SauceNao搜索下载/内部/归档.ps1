@@ -1,4 +1,4 @@
-function Get-搜索缓存 {
+﻿function Get-搜索缓存 {
     param([string]$路径)
 
     if (![IO.File]::Exists($路径)) { return }
@@ -17,7 +17,7 @@ function Save-搜索缓存 {
     $临时路径 = "$路径.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         [IO.File]::WriteAllText($临时路径, (ConvertTo-Json -InputObject $缓存 -Depth 24 -Compress))
-        [IO.File]::Move($临时路径, $路径, $true)
+        Move-状态文件 $临时路径 $路径
     }
     finally { [IO.File]::Delete($临时路径) }
 }
@@ -35,7 +35,9 @@ function Test-下载条件 {
 function Get-已有原图 {
     param($缓存, [string]$相对路径, [string]$目录, [double]$最小相似度, $本地信息, [int]$最小宽度, [int]$最小高度, [int]$结果序号)
 
-    foreach ($记录 in ($缓存.归档组 ?? $缓存.归档)) {
+    $归档组 = $缓存.归档组
+    if ($null -eq $归档组) { $归档组 = $缓存.归档 }
+    foreach ($记录 in $归档组) {
         if ($记录.结果序号 -ne $结果序号) { continue }
         if ($记录.源文件 -ne $相对路径 -or $记录.相似度 -lt $最小相似度) { continue }
         if (!$记录.文件名 -or [IO.Path]::GetFileName($记录.文件名) -ne $记录.文件名) { continue }
@@ -131,13 +133,6 @@ function Save-候选原图 {
                 $失败说明.Add("HTTP404|${页说明}：$干净消息")
                 $标记完成 = $true
             }
-            elseif ($_.Exception -is [Net.Http.HttpRequestException] -and $null -ne [object]$_.Exception.StatusCode -and
-                $_.Exception.StatusCode -ne [Net.HttpStatusCode]::NotFound) {
-                $失败说明.Add("${页说明}：$异常消息")
-            }
-            elseif (Test-瞬态网络错误 $_.Exception) {
-                $失败说明.Add("${页说明}：$异常消息")
-            }
             else {
                 $失败说明.Add("${页说明}：$异常消息")
             }
@@ -149,7 +144,7 @@ function Save-候选原图 {
         }
     }
     [pscustomobject]@{
-        归档组 = @($归档记录组)
+        归档组 = $归档记录组.ToArray()
         说明 = $失败说明 -join '；'
         已完成页 = @($完成组)
         页数 = $总页数

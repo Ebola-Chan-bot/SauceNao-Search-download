@@ -1,4 +1,4 @@
-$图站域名 = @{
+﻿$图站域名 = @{
     Pixiv = 'pixiv.net'
     Danbooru = 'danbooru.donmai.us'
     Gelbooru = 'gelbooru.com'
@@ -103,7 +103,7 @@ function Get-图站原图 {
             $作品地址 = "https://www.pixiv.net/artworks/$编号"
             try { $响应 = Invoke-图像请求 $客户端 "https://www.pixiv.net/ajax/illust/$编号/pages" -来源 $作品地址 }
             catch {
-                if ($_.Exception -is [Net.Http.HttpRequestException] -and $_.Exception.StatusCode -eq [Net.HttpStatusCode]::NotFound) {
+                if ((Get-HTTP错误状态 $_.Exception) -eq 404) {
                     throw "HTTP404|$($_.Exception.Message) 作品：$作品地址"
                 }
                 throw
@@ -186,8 +186,8 @@ function Get-图站原图 {
     [pscustomobject]@{
         作品地址 = $作品地址
         原图地址 = [uri]($地址.AbsoluteUri -replace '^http:', 'https:')
-        宽度 = [int]($图片.image_width ?? $图片.width)
-        高度 = [int]($图片.image_height ?? $图片.height)
+        宽度 = if ($null -ne $图片.image_width) { [int]$图片.image_width } else { [int]$图片.width }
+        高度 = if ($null -ne $图片.image_height) { [int]$图片.image_height } else { [int]$图片.height }
         页码 = $null
         页数 = 1
     }

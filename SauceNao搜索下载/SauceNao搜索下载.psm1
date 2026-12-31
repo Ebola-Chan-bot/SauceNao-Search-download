@@ -1,9 +1,31 @@
-if (!$IsWindows) { throw '本模块需要 Windows 图像解码器。' }
+﻿if ($PSEdition -eq 'Core' -and !$IsWindows) { throw '本模块需要 Windows 图像解码器。' }
+
+Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
+if ($PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.Web -ErrorAction Stop }
 
 . "$PSScriptRoot/内部/图片.ps1"
 . "$PSScriptRoot/内部/请求.ps1"
 . "$PSScriptRoot/内部/图站.ps1"
 . "$PSScriptRoot/内部/归档.ps1"
+
+function Get-规范目录路径 {
+    param([string]$路径)
+
+    if ($路径.Length -le [IO.Path]::GetPathRoot($路径).Length) { return $路径 }
+    $路径.TrimEnd('\', '/')
+}
+
+function Move-状态文件 {
+    param([string]$临时路径, [string]$路径)
+
+    if ($PSEdition -eq 'Core') {
+        [IO.File]::Move($临时路径, $路径, $true)
+    }
+    elseif ([IO.File]::Exists($路径)) {
+        [IO.File]::Replace($临时路径, $路径, [NullString]::Value)
+    }
+    else { [IO.File]::Move($临时路径, $路径) }
+}
 
 class SauceNAO额度耗尽异常 : System.Exception {
     SauceNAO额度耗尽异常([string]$消息) : base($消息) {}
@@ -44,7 +66,7 @@ function Wait-SauceNAO搜索配额 {
                 try {
                     $内容 = ConvertTo-Json -InputObject ([pscustomobject]@{版本 = 1; 时间戳 = @($时间戳组)}) -Depth 4 -Compress
                     [IO.File]::WriteAllText($临时路径, $内容)
-                    [IO.File]::Move($临时路径, $状态路径, $true)
+                    Move-状态文件 $临时路径 $状态路径
                 }
                 finally { [IO.File]::Delete($临时路径) }
                 return
@@ -84,7 +106,7 @@ function Save-用户设置 {
     $临时路径 = "$路径.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         [IO.File]::WriteAllText($临时路径, (ConvertTo-Json -InputObject $值 -Depth 8 -Compress))
-        [IO.File]::Move($临时路径, $路径, $true)
+        Move-状态文件 $临时路径 $路径
     }
     finally { [IO.File]::Delete($临时路径) }
 }
@@ -146,7 +168,7 @@ function Test-瞬态网络错误 {
     while ($当前异常) {
         if ($当前异常 -is [Net.Sockets.SocketException] -or $当前异常 -is [TimeoutException]) { return $true }
         if ($当前异常 -is [Net.Http.HttpRequestException]) {
-            $状态码 = [object]$当前异常.StatusCode
+            $状态码 = Get-HTTP错误状态 $当前异常
             if ($null -eq $状态码) { return $true }
         }
         $当前异常 = $当前异常.InnerException
@@ -159,6 +181,7 @@ function Get-HTTP错误状态 {
 
     $当前异常 = $异常
     while ($当前异常) {
+        if ($null -ne $当前异常.Data['HTTP状态码']) { return [int]$当前异常.Data['HTTP状态码'] }
         if ($当前异常 -is [Net.Http.HttpRequestException] -and $null -ne [object]$当前异常.StatusCode) {
             return [int]$当前异常.StatusCode
         }
@@ -197,7 +220,8 @@ function Invoke-单图找回 {
         $缓存 = $null
         if (!$批次.刷新搜索 -or $批次.已刷新.Contains($摘要)) { $缓存 = Get-搜索缓存 $缓存路径 }
         $本地信息 = Get-图片信息 $图片.FullName -生成样本:(!$缓存)
-        if ($缓存 -and ($缓存.样本方向 ?? 1) -ne $本地信息.EXIF方向) {
+        $缓存方向 = if ($null -eq $缓存.样本方向) { 1 } else { $缓存.样本方向 }
+        if ($缓存 -and $缓存方向 -ne $本地信息.EXIF方向) {
             $缓存 = $null
             $本地信息 = Get-图片信息 $图片.FullName -生成样本
         }
@@ -227,7 +251,7 @@ function Invoke-单图找回 {
                     return $结果
                 }
                 catch [Net.Http.HttpRequestException] {
-                    $状态码 = [int]$_.Exception.StatusCode
+                    $状态码 = Get-HTTP错误状态 $_.Exception
                     if ($状态码 -notin $script:搜索重试状态码) {
                         $结果.状态 = '搜索停止'
                         $结果.说明 = $_.Exception.Message
@@ -575,7 +599,7 @@ function Save-SauceNAO原图 {
     }
     if (!$绑定参数.ContainsKey('不递归')) { $不递归 = [bool]$设置.不递归 }
     $设置 | Add-Member -NotePropertyName 不递归 -NotePropertyValue ([bool]$不递归) -Force
-    $目标目录 = [IO.Path]::TrimEndingDirectorySeparator($PSCmdlet.GetUnresolvedProviderPathFromPSPath($目标目录))
+    $目标目录 = Get-规范目录路径 ($PSCmdlet.GetUnresolvedProviderPathFromPSPath($目标目录))
     if ([IO.File]::Exists($目标目录)) { throw "目标目录是一个文件：$目标目录" }
     $目标前缀 = $目标目录.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
     $格式 = $script:图片扩展名
@@ -583,7 +607,7 @@ function Save-SauceNAO原图 {
     foreach ($路径 in $源路径) {
         $来源 = Get-Item -LiteralPath $路径 -Force
         if ($来源 -isnot [IO.FileSystemInfo]) { throw "源路径必须是文件系统路径：$路径" }
-        $完整路径 = [IO.Path]::TrimEndingDirectorySeparator($来源.FullName)
+        $完整路径 = Get-规范目录路径 $来源.FullName
         if ($完整路径 -eq $目标目录 -or $完整路径.StartsWith($目标前缀, [StringComparison]::OrdinalIgnoreCase)) {
             throw "源路径不能与目标目录相同或位于目标目录内：$路径"
         }
@@ -599,7 +623,7 @@ function Save-SauceNAO原图 {
         }
         foreach ($文件 in $候选文件) {
             if ($输入图片.ContainsKey($文件.FullName)) { continue }
-            $相对路径 = if ($来源 -is [IO.DirectoryInfo]) { [IO.Path]::GetRelativePath($完整路径, $文件.FullName) } else { $文件.Name }
+            $相对路径 = if ($来源 -is [IO.DirectoryInfo]) { $文件.FullName.Substring($完整路径.Length).TrimStart('\', '/') } else { $文件.Name }
             $输入图片.Add($文件.FullName, [pscustomobject]@{ 图片 = $文件; 相对路径 = $相对路径 })
         }
     }
