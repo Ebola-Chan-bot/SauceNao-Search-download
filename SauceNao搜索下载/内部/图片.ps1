@@ -79,18 +79,18 @@ function Remove-重复文件 {
     清理内容逐字节相同的文件，每组自动保留一份。
 
     .DESCRIPTION
-    默认跨子目录比较所有类型的文件，包括空文件。每组保留首个扫描到的可读文件，不能指定保留哪一份。跳过链接和回收站内文件。无法确认支持回收站时，永久删除仍需单独确认。
+    默认递归比较所有指定目录中的文件，包括空文件。每组优先保留最先包含该内容的输入目录中的一份。同一目录内保留首个成功读取的副本。跳过链接和回收站内文件。无法确认支持回收站时，按输入目录单独确认永久删除。
 
     .PARAMETER 目录
-    要检查的目录，省略时使用当前目录。
+    按保留优先级排列的目录数组，省略时使用当前目录。重复或重叠的路径只处理一次。
 
     .PARAMETER 不递归
     只检查指定目录的直接子文件。
 
     .EXAMPLE
-    Remove-重复文件 'D:\待整理' -WhatIf
+    Remove-重复文件 -目录 'D:\图库','E:\待整理' -WhatIf
 
-    预览重复文件及自动保留的路径。
+    预览跨目录去重结果。两处都有的文件优先保留在 D:\图库。
 
     .EXAMPLE
     Remove-重复文件 'D:\待整理' -不递归 -Confirm:$false
@@ -99,24 +99,37 @@ function Remove-重复文件 {
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param(
-        [Parameter(Position = 0)][ValidateNotNullOrEmpty()][string]$目录 = '.',
+        [Parameter(Position = 0)][ValidateNotNullOrEmpty()][string[]]$目录 = @('.'),
         [switch]$不递归
     )
 
-    $来源 = Get-Item -LiteralPath $目录 -Force -ErrorAction Stop
-    if ($来源 -isnot [IO.DirectoryInfo] -or ($来源.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw '请选择文件夹，不能指定文件或目录链接。'
+    $已扫描 = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $大小分组 = @{}
+    foreach ($路径 in $目录) {
+        $来源 = Get-Item -LiteralPath $路径 -Force -ErrorAction Stop
+        if ($来源 -isnot [IO.DirectoryInfo] -or ($来源.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "请选择文件夹，不能指定文件或目录链接：$路径"
+        }
+        $来源状态 = [pscustomobject]@{
+            目录 = $来源.FullName
+            可回收 = Test-支持回收站 $来源
+            已确认永久删除 = $false
+        }
+        Get-ChildItem -LiteralPath $来源.FullName -File -Recurse:(!$不递归) -Force -Attributes !ReparsePoint |
+            Where-Object { $_.FullName -notmatch '\\\$Recycle\.Bin\\' -and $已扫描.Add($_.FullName) } |
+            ForEach-Object {
+                if (!$大小分组.ContainsKey($_.Length)) {
+                    $大小分组[$_.Length] = [Collections.Generic.List[object]]::new()
+                }
+                $大小分组[$_.Length].Add([pscustomobject]@{ 文件 = $_; 来源 = $来源状态 })
+            }
     }
-    $可回收 = Test-支持回收站 $来源
-    $操作 = if ($可回收) { '移入回收站' } else { '永久删除' }
-    $已确认永久删除 = $false
-    $大小分组 = Get-ChildItem -LiteralPath $来源.FullName -File -Recurse:(!$不递归) -Force -Attributes !ReparsePoint |
-        Where-Object { $_.FullName -notmatch '\\\$Recycle\.Bin\\' } |
-        Group-Object -Property Length | Where-Object Count -gt 1
 
-    foreach ($分组 in $大小分组) {
+    foreach ($分组 in $大小分组.Values) {
+        if ($分组.Count -lt 2) { continue }
         $保留表 = @{}
-        foreach ($文件 in $分组.Group) {
+        foreach ($项目 in $分组) {
+            $文件 = $项目.文件
             try {
                 $摘要 = (Get-FileHash -LiteralPath $文件.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
                 if (!$保留表.ContainsKey($摘要)) {
@@ -124,14 +137,16 @@ function Remove-重复文件 {
                     continue
                 }
                 $保留 = $保留表[$摘要]
+                $可回收 = $项目.来源.可回收
+                $操作 = if ($可回收) { '移入回收站' } else { '永久删除' }
                 $描述 = "$($文件.FullName) | 保留=$($保留.FullName)"
                 if (!$可回收 -and !$WhatIfPreference) {
-                    if (!$已确认永久删除) {
-                        $警告 = "无法确认此路径支持回收站。将永久删除 $($来源.FullName) 中的重复文件（递归：$(!$不递归)），每组保留一份，无法从回收站还原。"
+                    if (!$项目.来源.已确认永久删除) {
+                        $警告 = "无法确认此路径支持回收站。将永久删除 $($项目.来源.目录) 中的重复文件（递归：$(!$不递归)），每组保留一份，无法从回收站还原。"
                         Write-Warning $警告
                         $全部确认 = $全部拒绝 = $false
                         if (!$PSCmdlet.ShouldContinue($警告, '确认永久删除', $true, [ref]$全部确认, [ref]$全部拒绝)) { return }
-                        $已确认永久删除 = $true
+                        $项目.来源.已确认永久删除 = $true
                     }
                 }
                 elseif (!$PSCmdlet.ShouldProcess($描述, $操作)) { continue }
