@@ -1,6 +1,6 @@
 ﻿using namespace System.Net.Http
 
-$script:搜索重试状态码 = 429, 500, 502, 521
+$script:搜索停止状态码 = 401, 402, 403
 
 function New-图像客户端 {
     $处理器 = [HttpClientHandler]::new()
@@ -136,7 +136,7 @@ function Invoke-图像请求 {
             }
             if ($需要验证) { $说明 += 'Cloudflare 要求浏览器验证。' }
             $说明 += " URL=$(Get-诊断地址 $地址)"
-            if ($状态码 -in $script:搜索重试状态码) {
+            if (($表单 -and $状态码 -notin $script:搜索停止状态码) -or $状态码 -in 429, 500, 502, 520, 521) {
                 $头值 = {
                     param([string]$名称)
                     $值组 = $null
@@ -157,7 +157,7 @@ function Invoke-图像请求 {
                 $说明 += "; Content-Type=$contentType; Server=$server; CF-Ray=$cfRay; Retry-After=$retryAfter; Body=$正文摘要"
             }
             $每日限额 = $false
-            if ($表单 -and $状态码 -in 401, 402, 403, 429) {
+            if ($表单 -and ($状态码 -in $script:搜索停止状态码 -or $状态码 -eq 429)) {
                 if ($状态码 -eq 429 -and $地址.Host -eq 'saucenao.com') {
                     try {
                         $数据 = ConvertFrom-Json -InputObject $正文 -ErrorAction Stop
